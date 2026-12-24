@@ -1,7 +1,7 @@
-"""Song card, app-opened music and light-glass clicks on real Windows."""
+"""Song card and app-opened music on real Windows, in light mode."""
 import ctypes, json, os, subprocess, sys, tempfile, threading, time, types
 data = tempfile.mkdtemp(); os.environ["APPDATA"] = data; d = os.path.join(data, "Spotify Voice"); os.makedirs(d)
-open(os.path.join(d, ".env"), "w").write(f"SPOTIPY_CLIENT_ID={'0' * 32}\nGLASS=true\nGLASS_STYLE=light\n")
+open(os.path.join(d, ".env"), "w").write(f"SPOTIPY_CLIENT_ID={'0' * 32}\nTHEME=light\n")
 open(os.path.join(d, "app_music.json"), "w").write('[{"exe":"Notepad.exe","name":"Notepad","music":"the album Octane"}]')
 ran = []
 sv = types.ModuleType("spotify_voice"); sv.STOP = threading.Event(); sv.submit = ran.append; sv.start_ducker = sv.stop_ducker = lambda: None
@@ -21,7 +21,6 @@ u = ctypes.WinDLL("user32"); u.GetForegroundWindow.restype = u.WindowFromPoint.r
 class P(ctypes.Structure): _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 u.WindowFromPoint.argtypes = [P]; u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
 def top(w): return u.GetAncestor(w.winfo_id(), 2)
-app.GLASS_STATE = 2
 print("starting", flush=True)
 import atexit; atexit.register(lambda: print("python is closing", flush=True))
 root = app.ctk.CTk(); print("window made", flush=True)
@@ -40,26 +39,13 @@ def step2(before):
     res["card alpha"] = round(float(c.w.attributes("-alpha")), 2); assert res["card alpha"] > .9
     assert u.GetForegroundWindow() == before, "card took focus"
     assert u.GetAncestor(u.WindowFromPoint(P(c.w.winfo_rootx() + 50, c.w.winfo_rooty() + 50)), 2) != top(c.w), "card blocks clicks"
-    # a gap between things in the light glass: must land on our own sheet, not the desktop
-    hit = u.GetAncestor(u.WindowFromPoint(P(root.winfo_rootx() + 8, root.winfo_rooty() + 300)), 2)
-    res["glass gap hits"] = "sheet" if hit == top(root._sheet) else "window" if hit == top(root) else "SOMETHING BEHIND"
-    assert res["glass gap hits"] != "SOMETHING BEHIND"
-    sheet = top(root._sheet)
-    assert u.IsWindowVisible(ctypes.c_void_p(sheet)), "sheet not shown"
-    root.withdraw(); root.after(400, lambda: step2b(sheet))
-def step2b(sheet):
-    print("step2b(sheet)", flush=True)
-    assert not u.IsWindowVisible(ctypes.c_void_p(sheet)), "sheet left behind in tray"; root.deiconify()
     res["proc"] = subprocess.Popen(["notepad.exe"]); root.after(7000, step3)
 def step3():
     print("step3()", flush=True)
     n = [0]; root.bind("<Configure>", lambda e: n.__setitem__(0, n[0] + 1), add="+"); root.geometry("+60+10")
     root.after(1500, lambda: step4(n))
 def step4(n):
-    print("step4(n)", flush=True)
-    res["events after one move"] = n[0]
-    r = (root.winfo_rootx(), root.winfo_rooty()); s = (root._sheet.winfo_rootx(), root._sheet.winfo_rooty())
-    assert n[0] < 60, "event storm"; assert abs(r[0] - s[0]) < 3 and abs(r[1] - s[1]) < 3, (r, s)
+    res["events after one move"] = n[0]; assert n[0] < 60, "event storm"
     assert ran == ["play the album Octane"], ran
     assert app.SongCard.current is None, "card never went away"
     res["app list with notepad"] = app.open_apps(); res["proc"].kill()
