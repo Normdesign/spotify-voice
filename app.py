@@ -107,9 +107,10 @@ _glass_windows = []
 
 
 def use_glass_colors():
-    global GLASS_ON, CARD, CARD2, LINE, MUTED, GREY, RIM
+    global GLASS_ON, CARD, CARD2, LINE, MUTED, GREY, RIM, BLUE, RED
     GLASS_ON, RIM = True, 1
-    CARD, CARD2, LINE, MUTED, GREY = "#232327", "#3a3a40", "#46464c", "#c2c2c8", "#6a6a70"
+    CARD, CARD2, LINE, MUTED, GREY = "#232327", "#3a3a40", "#46464c", "#d0d0d6", "#6a6a70"
+    BLUE, RED = "#6cbcff", "#ff7a72"            # colors wash out over glass, so lift them a little
 
 
 def Card(parent):
@@ -173,7 +174,7 @@ def _paint_glass(w, on, tint):
     u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     u.SetWindowCompositionAttribute.argtypes = [wintypes.HWND, ctypes.c_void_p]
     hwnd = u.GetAncestor(w.winfo_id(), 2)
-    alpha = int(255 * (0.22 + 0.68 * tint))
+    alpha = int(255 * (0.42 + 0.48 * tint))            # never so clear that the text gets lost
     accent = Accent(GLASS_STATE if on else 0, 2, (alpha << 24) | 0x140F0F if on else 0, 0)
     data = Data(19, ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p), ctypes.sizeof(accent))
     u.SetWindowCompositionAttribute(hwnd, ctypes.byref(data))
