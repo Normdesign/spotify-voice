@@ -58,6 +58,55 @@ jobs:
           & $iscc /Q installer.iss
           if (-not (Test-Path "Spotify Voice Setup.exe")) { throw "Installer was not made" }
 
+      - name: Test updating over a running copy
+        shell: pwsh
+        timeout-minutes: 25
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $want = "${{ steps.ver.outputs.version }}"
+          $app  = "$env:LOCALAPPDATA\Programs\Spotify Voice"
+          $code = "$env:APPDATA\Spotify Voice\code"
+          $quiet = "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/CLOSEAPPLICATIONS"
+          function Run-Setup($exe, $log) {
+            $p = Start-Process $exe -ArgumentList ($quiet + "/LOG=$log") -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(480000)) { $p.Kill(); return "timed out" }
+            return $p.ExitCode
+          }
+          function Get-Installed { (Get-ChildItem $app -Recurse -Filter version.txt | Select-Object -First 1 | Get-Content -Raw).Trim() }
+          function Get-Copies { @(Get-Process "Spotify Voice" -ErrorAction SilentlyContinue).Count }
+
+          mkdir old | Out-Null
+          gh release download --pattern "*.exe" --dir old
+          $old = (Get-ChildItem old\*.exe)[0].FullName
+          "Fresh install of the published version: exit $(Run-Setup $old "$pwd\t1.log")"
+          Start-Sleep 25
+          Start-Process "$app\Spotify Voice.exe"
+          Start-Sleep 25
+          "Installed $(Get-Installed), copies running: $(Get-Copies)"
+
+          # what people hit before: the published installer over running copies (information only)
+          mkdir $code -Force | Out-Null; "x" | Set-Content "$code\marker.txt"
+          "Published installer over running copies: exit $(Run-Setup $old "$pwd\t2.log"), really installed: $(-not (Test-Path "$code\marker.txt"))"
+          Select-String -Path t2.log -Pattern "abort|in use|shut|could not|cancel" | Select-Object -Last 12 | ForEach-Object { "   " + $_.Line }
+
+          # the new installer must get through
+          if ((Get-Copies) -lt 2) { Start-Process "$app\Spotify Voice.exe"; Start-Sleep 20 }
+          mkdir $code -Force | Out-Null; "x" | Set-Content "$code\marker.txt"
+          "Copies running before update: $(Get-Copies)"
+          $exit = Run-Setup "$pwd\Spotify Voice Setup.exe" "$pwd\t3.log"
+          "New installer over running copies: exit $exit, installed $(Get-Installed)"
+          if ($exit -ne 0 -or (Get-Installed) -ne $want -or (Test-Path "$code\marker.txt")) {
+            Get-Content t3.log -Tail 60; throw "Updating over a running copy failed"
+          }
+          Start-Sleep 25
+          if ((Get-Copies) -ne 1) { throw "App did not reopen after the update (copies: $(Get-Copies))" }
+          Start-Process "$app\Spotify Voice.exe"; Start-Sleep 20
+          if ((Get-Copies) -ne 1) { throw "A second copy opened (copies: $(Get-Copies))" }
+          "Reopened by itself, and only one copy runs."
+          Stop-Process -Name "Spotify Voice" -Force
+
       - name: Post the release
         shell: pwsh
         env:
