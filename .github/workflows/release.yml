@@ -47,7 +47,7 @@ jobs:
           --collect-all onnxruntime --collect-all tokenizers --collect-all av
           --collect-all _sounddevice_data --collect-all vosk --collect-submodules comtypes
           --collect-all customtkinter --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer
-          --hidden-import pystray._win32 --collect-submodules pystray
+          --hidden-import pystray._win32 --collect-submodules pystray --collect-submodules pycaw --hidden-import psutil
           launcher.py
 
       - name: Make the installer
@@ -105,6 +105,10 @@ jobs:
           Start-Process "$app\Spotify Voice.exe"; Start-Sleep 20
           if ((Get-Copies) -ne 1) { throw "A second copy opened (copies: $(Get-Copies))" }
           "Reopened by itself, and only one copy runs."
+          $c = Start-Process "$app\Spotify Voice.exe" -ArgumentList "--check-audio" -PassThru; $null = $c.WaitForExit(120000)
+          $audio = Get-Content "$env:APPDATA\Spotify Voice\audio_check.txt" -Raw
+          "Volume mixer from the packaged app: $audio"
+          if ($audio -match "Import|Module") { throw "Audio parts are missing from the package" }
           Stop-Process -Name "Spotify Voice" -Force
 
       - name: Post the release
