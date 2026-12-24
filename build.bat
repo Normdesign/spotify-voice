@@ -26,7 +26,7 @@ pyinstaller --noconfirm --clean --windowed --name "Spotify Voice" --icon app.ico
   --hidden-import app --hidden-import spotify_voice --hidden-import pyttsx3.drivers.sapi5 ^
   --collect-all faster_whisper --collect-all ctranslate2 --collect-all openwakeword ^
   --collect-all onnxruntime --collect-all tokenizers --collect-all av ^
-  --collect-all _sounddevice_data --collect-all vosk --collect-submodules comtypes --collect-all customtkinter --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer --hidden-import pystray._win32 --collect-submodules pystray --collect-submodules pycaw --hidden-import psutil ^
+  --collect-all _sounddevice_data --collect-all vosk --collect-submodules comtypes --collect-all customtkinter --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer --hidden-import pystray._win32 --collect-submodules pystray --collect-submodules pycaw --hidden-import extras --collect-all nacl --hidden-import _cffi_backend --hidden-import psutil ^
   launcher.py || goto fail
 
 echo.

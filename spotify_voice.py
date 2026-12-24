@@ -828,6 +828,13 @@ def run_custom(c, spot, ducked_from):
     kind, value = item["type"], (item.get("value") or "").strip()
     value = value.replace("{rest}", rest).strip()
     log(f"Custom command: {item['phrase']}")
+    if kind == "claude" and value:
+        count("claude")                    # what you ask Claude isn't written down, only that you did
+    else:
+        count("say", text=c)
+    if kind in ("app", "website", "claude"):
+        name = "Claude" if kind == "claude" else re.sub(r"^(open|launch|start|run) (up )?", "", item["phrase"].lower()).title()
+        count("app", name=name)
     set_vol = False
     try:
         if kind == "play":
@@ -858,6 +865,17 @@ def run_custom(c, spot, ducked_from):
     except Exception as e:
         log(f"Custom command failed: {e}")
     return set_vol
+
+
+import extras
+
+BY_VOICE = False                 # is the command being run one that was spoken?
+SPOT = None                      # the signed-in Spotify, for the Wrapped window
+
+
+def count(kind, **info):
+    if BY_VOICE:
+        extras.note(kind, **info)
 
 
 # ------------------------------------------------- turn the music down while people talk in Discord
@@ -1184,6 +1202,14 @@ def add_to_playlist(spot, name):
     speak(f"Added {title} to {pl['name']}.")
 
 
+def _understood(c):
+    """Would handle() do something with this, rather than say it's not sure?"""
+    return bool(NOW_PLAYING.fullmatch(c.replace("'", " ")) or SAVE_THIS.fullmatch(c) or ADD_TO.fullmatch(c)
+                or parse_volume_command(c) or match_action(c)
+                or re.search(r"\bshuffl|\bloop|\brepeat|\bplaylist\b|\bmix (it|this|them)|\bqueue\b|random order", c)
+                or re.match(r"(?:play|put on|throw on|start) .+", c))
+
+
 def handle(cmd, spot, ducked_from, depth=0):
     """Run one command. Returns True if it set the volume itself."""
     sp = spot.sp
@@ -1192,10 +1218,15 @@ def handle(cmd, spot, ducked_from, depth=0):
         speak("Didn't catch that.")
         return False
     if depth == 0 and claude_enabled():
-        c = fix_claude(c)
+        fixed = fix_claude(c)
+        if fixed != c:
+            count("miss", text=c, meant=fixed)
+        c = fixed
         cmd = c                                             # a question goes to Claude with the name fixed too
         if _NEW_CHAT.fullmatch(c):                           # a normal, saved chat (not a question)
             log(f"Heard: \"{c}\"")
+            count("app", name="Claude")
+            count("claude")
             speak("Opening Claude.")
             claude_new_chat()
             return False
@@ -1204,6 +1235,16 @@ def handle(cmd, spot, ducked_from, depth=0):
         res = run_custom(c, spot, ducked_from)
         if res is not None:
             return res
+    if extras.handle(c, spot, sys.modules[__name__]):
+        if depth == 0:
+            count("say", text=c)
+        return False
+
+    known = len(c.split()) <= 1 or not extras.QUESTION.match(c)
+    if depth == 0 and _understood(c):
+        count("say", text=c)
+    elif depth == 0 and known:
+        count("miss", text=c)
 
     # --- what's playing / save this (checked early so other words in the phrase can't grab them)
     if NOW_PLAYING.fullmatch(c.replace("'", " ")):
@@ -1341,6 +1382,7 @@ def handle(cmd, spot, ducked_from, depth=0):
             # anything it can't do goes to Claude as a new chat (only on when CLAUDE_FALLBACK=true)
             log(f"Asking Claude: {cmd}")
             speak("Asking Claude.")
+            count("claude")
             claude_new_chat(cmd.strip(), question=True)
             return False
         speak("Not sure what to do with that.")
@@ -1892,7 +1934,8 @@ def confirm_wake(whisper, audio_int16):
 
 
 HOTWORDS = ("Spotify, skip, next, pause, play, resume, continue, volume, louder, quieter, "
-            "playlist, shuffle, previous, back, what's playing, save this")
+            "playlist, shuffle, previous, back, what's playing, save this, "
+            "my song, Wrapped, the one that goes")
 
 
 def claude_enabled():
@@ -1997,7 +2040,9 @@ def main():
 
     raise_priority()
     log("Connecting to Spotify…")
-    spot = SpotifyControl()
+    global BY_VOICE, SPOT
+    spot = SPOT = SpotifyControl()
+    threading.Thread(target=extras.keep_plays, args=(spot.sp, STOP), daemon=True).start()
 
     warm_up_voice()
     log("Loading wake word model…")
@@ -2102,7 +2147,11 @@ def main():
                     log(f"No command heard. (heard: \"{heard}\")")
                 else:
                     before_command(text)
-                    set_vol = handle(text, spot, ducked_from)
+                    BY_VOICE = True
+                    try:
+                        set_vol = handle(text, spot, ducked_from)
+                    finally:
+                        BY_VOICE = False
             except Exception as e:
                 log(f"Error: {e}")
                 speak("Something went wrong with Spotify.")

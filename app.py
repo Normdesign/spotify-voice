@@ -67,6 +67,7 @@ DEFAULTS = {
     "SAY_SIR": "true",
     "KEEP_RUNNING": "true",
     "START_HIDDEN": "true",
+    "KEEP_STATS": "true",
     "SONG_CARD": "true",
     "APP_MUSIC": "true",
     "GLASS": "false",
@@ -287,6 +288,11 @@ def windows_transparency_on():
         return True
 
 
+def json_text(data):
+    import json
+    return json.dumps(data)
+
+
 # ------------------------------------------------------------------ settings file
 def read_env():
     cfg = dict(DEFAULTS)
@@ -486,6 +492,8 @@ class App:
         root.after(4000, self.check_updates)
         root.after(500, self._watch_show_request)
         root.after(1500, self._start_ducker)
+        root.after(8000, self._mail)
+        root.after(12000, self._check_wrapped)
         self.app_watch = AppWatcher(lambda name, music: self.q.put(f"__APP_OPENED__{name}|{music}"))
         if self.cfg.get("APP_MUSIC", "true") == "true":
             threading.Thread(target=self.app_watch.run, daemon=True).start()
@@ -620,6 +628,13 @@ class App:
             return
         if line.startswith("__UPDATE_READY__"):
             self._run_installer(line[len("__UPDATE_READY__"):])
+            return
+        if line.startswith("__WRAPPED__"):
+            import json
+            WrappedWindow(self, json.loads(line[len("__WRAPPED__"):]))
+            return
+        if line.startswith("__REPORTS__"):
+            self._new_reports(int(line[len("__REPORTS__"):]))
             return
         if line.startswith("__APP_OPENED__"):
             name, music = line[len("__APP_OPENED__"):].split("|", 1)
@@ -803,6 +818,7 @@ class App:
             def card(title, artists, art, playing):
                 import json
                 self.q.put("__SONG__" + json.dumps([title, artists, art, playing]))
+            sv.extras.on_wrapped = lambda r: self.q.put("__WRAPPED__" + json_text(r))
             sv.on_now_playing = card if self.cfg.get("SONG_CARD", "true") == "true" else None
         return self.engine
 
@@ -911,6 +927,10 @@ class App:
                            ("Name it", "add “called [name]”")]),
             ("OTHER", [("What's playing", "what's playing? · what song is this? (always answers out loud)"),
                        ("Save it", "save this · add this to my [name] playlist"), ("Queue", "queue [song]")]),
+            ("REMEMBER", [("By the words", "play the one that goes [a bit you remember]"),
+                          ("By the time", "what was the song an hour ago?"),
+                          ("Your song", "make this my song · play my song"),
+                          ("Wrapped", "give me my mini wrapped · show my year wrapped")]),
         ]
         mine = read_custom()
         if mine:
@@ -934,6 +954,53 @@ class App:
 
     def open_settings(self):
         SettingsWindow(self)
+
+    # ---------------------------------------------------------- bug reports + yearly Wrapped
+    def _mail(self):
+        """Send reports that are waiting; in the maker's copy, also pick up new ones."""
+        def run():
+            try:
+                extras.send_reports()
+            except Exception:
+                pass
+            try:
+                new = extras.collect_reports()
+                if new:
+                    self.q.put(f"__REPORTS__{len(new)}")
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+        self.root.after(10 * 60 * 1000 if extras.is_maker() else 60 * 60 * 1000, self._mail)
+
+    def _bar(self, text, command):
+        bar = ctk.CTkButton(self.root, text=text, height=38, corner_radius=12, fg_color=BLUE, hover_color=BLUE,
+                            text_color="#ffffff" if not GLASS_ON or GLASS_LIGHT else "#000000", font=(FONT, 14, "bold"))
+        bar.configure(command=lambda: (bar.destroy(), command()))
+        bar.pack(fill="x", padx=24, pady=(12, 0), after=self.account.master)
+        return bar
+
+    def _tell(self, text):
+        try:
+            if self.tray and self.root.state() == "withdrawn":
+                self.tray.notify(text, APP_NAME)
+        except Exception:
+            pass
+
+    def _new_reports(self, n):
+        old = getattr(self, "report_bar", None)
+        if old and old.winfo_exists():
+            old.destroy()
+        text = "New bug report" if n == 1 else f"{n} new bug reports"
+        self.report_bar = self._bar(text + " — tap to read", lambda: ReportsWindow(self))
+        self._tell(text + ". Open the app to read it.")
+
+    def _check_wrapped(self):
+        year = extras.wrapped_due()
+        if year:
+            extras.mark_wrapped(year)
+            self._bar(f"Your {year} Voice Wrapped is here", lambda: WrappedWindow(self, period="year"))
+            self._tell(f"Your {year} Voice Wrapped is here.")
+        self.root.after(3 * 60 * 60 * 1000, self._check_wrapped)
 
     def apply_glass(self):
         try:
@@ -1073,6 +1140,237 @@ def write_custom(items):
     import json
     with open(CUSTOM_PATH, "w", encoding="utf-8") as f:
         json.dump(items, f, indent=2)
+
+
+# ------------------------------------------------------------------ Voice Wrapped + bug reports
+import extras
+
+
+def section(parent, text):
+    ctk.CTkLabel(parent, text=text, font=(FONT, 11), text_color=MUTED,
+                 anchor="w").pack(anchor="w", padx=30, pady=(18, 4))
+
+
+class WrappedWindow:
+    """Your week or your year: music, what you said, and what got misheard."""
+
+    def __init__(self, app, data=None, period="week"):
+        self.app = app
+        w = self.win = GlassWindow(app.root)
+        w.title("Voice Wrapped")
+        w.geometry("430x760")
+        w.after(200, w.lift)
+        top = ctk.CTkFrame(w, fg_color="transparent")
+        top.pack(fill="x", padx=24, pady=(26, 4))
+        ctk.CTkLabel(top, text="Voice Wrapped", font=(FONT, 30, "bold"), text_color=FG, anchor="w").pack(anchor="w")
+        self.which = ctk.StringVar(value="Week")
+        ctk.CTkSegmentedButton(top, values=["Week", "Year"], variable=self.which, fg_color=CARD2,
+                               unselected_color=CARD2, selected_color=PICKED, selected_hover_color=PICKED,
+                               unselected_hover_color=LINE, text_color="#101014" if GLASS_LIGHT else "#ffffff",
+                               font=(FONT, 14), corner_radius=8,
+                               command=lambda v: self.load(v.lower())).pack(fill="x", pady=(10, 0))
+        self.body = ctk.CTkScrollableFrame(w, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=10, pady=(0, 14))
+        self.asked = 0
+        if data:
+            self.which.set(data["period"].title())
+            self.render(data)
+        else:
+            self.which.set(period.title())
+            self.load(period)
+
+    def load(self, period):
+        for c in self.body.winfo_children():
+            c.destroy()
+        ctk.CTkLabel(self.body, text="Adding it up…", font=(FONT, 15), text_color=MUTED).pack(pady=60)
+        self.asked += 1
+        mine, box = self.asked, []
+        spot = getattr(self.app.engine, "SPOT", None) if self.app.engine else None
+
+        def work():
+            try:
+                box.append(extras.recap(period, spot.sp if spot else None))
+            except Exception:
+                box.append(extras.recap(period))
+
+        def wait():
+            if not self.win.winfo_exists() or mine != self.asked:
+                return
+            self.render(box[0]) if box else self.win.after(120, wait)
+        threading.Thread(target=work, daemon=True).start()
+        wait()
+
+    def render(self, r):
+        b = self.body
+        for c in b.winfo_children():
+            c.destroy()
+        if not (r["songs"] or r["commands"]):
+            ctk.CTkLabel(b, text="Nothing to show yet.\nIt starts counting today, so check back in a few days.",
+                         font=(FONT, 15), text_color=MUTED, justify="center").pack(pady=60)
+            return
+        hero = Card(b)
+        hero.pack(fill="x", padx=14, pady=(8, 0))
+        ctk.CTkLabel(hero, text="YOUR WEEK" if r["period"] == "week" else f"YOUR {r['year']}", font=(FONT, 12, "bold"),
+                     text_color=GREEN).pack(anchor="w", padx=18, pady=(16, 0))
+        if r["songs"]:
+            ctk.CTkLabel(hero, text=r["songs"][0]["name"], font=(FONT, 26, "bold"), text_color=FG, wraplength=330,
+                         justify="left", anchor="w").pack(anchor="w", padx=18, pady=(2, 0))
+            ctk.CTkLabel(hero, text="by " + r["songs"][0]["artist"] + " was your top song", font=(FONT, 13),
+                         text_color=MUTED, wraplength=330, justify="left").pack(anchor="w", padx=18)
+        nums = ctk.CTkFrame(hero, fg_color="transparent")
+        nums.pack(fill="x", padx=18, pady=(12, 16))
+        for value, label in ((r["minutes"], "minutes"), (r["plays"], "songs"), (r["commands"], "commands")):
+            f = ctk.CTkFrame(nums, fg_color="transparent")
+            f.pack(side="left", expand=True, fill="x")
+            ctk.CTkLabel(f, text=f"{value:,}", font=(FONT, 24, "bold"), text_color=FG, anchor="w").pack(anchor="w")
+            ctk.CTkLabel(f, text=label, font=(FONT, 12), text_color=MUTED, anchor="w").pack(anchor="w")
+        n = lambda i: extras.times(i["n"]) if i["n"] else ""
+        self.rows("TOP SONGS", [(i["name"], i["artist"], n(i)) for i in r["songs"]])
+        self.rows("TOP ARTISTS", [(i["name"], "", f"{i['n']} plays" if i["n"] else "") for i in r["artists"]])
+        self.rows("WHAT YOU SAID MOST", [(f"\u201c{i['text']}\u201d", "", n(i)) for i in r["phrases"]])
+        self.rows("OPENED BY VOICE", [(i["name"], "", n(i)) for i in r["apps"]])
+        self.rows("FUNNIEST MISHEARINGS", [(f"\u201c{i['text']}\u201d", f"You said \u201c{i['meant']}\u201d" if i["meant"] else
+                                            "No idea what you really said", "") for i in r["misheard"]], number=False)
+        foot = "Song counts from before today aren't included." if r["plays"] < 60 and not r["from_spotify"] else \
+               "Top songs and artists come from Spotify, for about the last year." if r["from_spotify"] else ""
+        if foot:
+            ctk.CTkLabel(b, text=foot, font=(FONT, 12), text_color=MUTED, wraplength=340,
+                         justify="left").pack(anchor="w", padx=30, pady=(14, 8))
+
+    def rows(self, title, items, number=True):
+        if not items:
+            return
+        section(self.body, title)
+        g = Card(self.body)
+        g.pack(fill="x", padx=14)
+        for i, (big, small, right) in enumerate(items):
+            if i:
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
+            f = ctk.CTkFrame(g, fg_color="transparent")
+            f.pack(fill="x", padx=16, pady=8)
+            if number:
+                ctk.CTkLabel(f, text=str(i + 1), font=(FONT, 16, "bold"), text_color=GREEN, width=22,
+                             anchor="w").pack(side="left")
+            if right:
+                ctk.CTkLabel(f, text=right, font=(FONT, 13), text_color=MUTED).pack(side="right", padx=(8, 0))
+            t = ctk.CTkFrame(f, fg_color="transparent")
+            t.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(t, text=big, font=(FONT, 15), text_color=FG, wraplength=235, justify="left",
+                         anchor="w").pack(anchor="w")
+            if small:
+                ctk.CTkLabel(t, text=small, font=(FONT, 12), text_color=MUTED, wraplength=235, justify="left",
+                             anchor="w").pack(anchor="w")
+
+
+class ReportWindow:
+    """For everyone: tell the person who made the app that something's wrong."""
+
+    def __init__(self, app):
+        self.app = app
+        w = self.win = GlassWindow(app.root)
+        w.title("Report a Bug")
+        w.geometry("430x600")
+        w.after(200, w.lift)
+        ctk.CTkLabel(w, text="Report a Bug", font=(FONT, 30, "bold"), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=24, pady=(26, 0))
+        ctk.CTkLabel(w, text="Something broken, or got an idea? This goes straight to the person who made the app.",
+                     font=(FONT, 13), text_color=MUTED, anchor="w", wraplength=380,
+                     justify="left").pack(anchor="w", padx=24, pady=(0, 14))
+        g = Card(w)
+        g.pack(fill="x", padx=24)
+        self.name = ctk.CTkEntry(g, placeholder_text="Your name (optional)", fg_color=CARD2, border_width=0,
+                                 corner_radius=8, height=36, font=(FONT, 13), text_color=FG,
+                                 placeholder_text_color=MUTED)
+        self.name.pack(fill="x", padx=16, pady=(14, 8))
+        self.text = ctk.CTkTextbox(g, height=170, fg_color=CARD2, border_width=0, corner_radius=8, font=(FONT, 14),
+                                   text_color=FG, wrap="word")
+        self.text.pack(fill="x", padx=16, pady=(0, 10))
+        r = ctk.CTkFrame(g, fg_color="transparent")
+        r.pack(fill="x", padx=16, pady=(0, 12))
+        ctk.CTkLabel(r, text="Include my last few commands", font=(FONT, 14), text_color=FG).pack(side="left")
+        self.log = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(r, text="", variable=self.log, progress_color=GREEN, fg_color=GREY, button_color=KNOB,
+                      button_hover_color=KNOB, switch_width=46, switch_height=26, width=50).pack(side="right")
+        self.msg = ctk.CTkLabel(w, text="Your app and Windows version are sent too, to help track it down.",
+                                font=(FONT, 12), text_color=MUTED, wraplength=370, justify="left")
+        self.msg.pack(anchor="w", padx=30, pady=(8, 0))
+        self.btn = ctk.CTkButton(w, text="Send", height=50, corner_radius=14, font=(FONT, 16, "bold"), fg_color=GREEN,
+                                 hover_color=GREEN_DK, text_color="#ffffff", command=self.send)
+        self.btn.pack(fill="x", padx=24, pady=(14, 0))
+
+    def send(self):
+        text = self.text.get("1.0", "end").strip()
+        if len(text) < 4:
+            self.msg.configure(text="Write what happened first.", text_color=AMBER)
+            return
+        lines = self.app.log.get("1.0", "end").strip().splitlines()[-8:] if self.log.get() else []
+        extras.queue_report(text, self.name.get(), APP_VERSION, lines)
+        self.btn.configure(text="Sending…", state="disabled")
+        box = []
+
+        def work():
+            try:
+                box.append(extras.send_reports())
+            except Exception:
+                box.append(1)
+
+        def wait():
+            if not self.win.winfo_exists():
+                return
+            if not box:
+                self.win.after(120, wait)
+                return
+            self.text.delete("1.0", "end")
+            self.btn.configure(text="Send", state="normal")
+            self.msg.configure(text="Sent. Thank you!" if not box[0] else
+                               "Saved. It'll be sent by itself when you're back online.", text_color=GREEN)
+        threading.Thread(target=work, daemon=True).start()
+        wait()
+
+
+class ReportsWindow:
+    """Only in the maker's copy: what people have sent."""
+
+    def __init__(self, app):
+        self.app = app
+        w = self.win = GlassWindow(app.root)
+        w.title("Bug Reports")
+        w.geometry("430x700")
+        w.after(200, w.lift)
+        ctk.CTkLabel(w, text="Bug Reports", font=(FONT, 30, "bold"), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=24, pady=(26, 0))
+        self.sub = ctk.CTkLabel(w, text="From everyone using the app. New ones come in every few minutes.",
+                                font=(FONT, 13), text_color=MUTED, anchor="w", wraplength=380, justify="left")
+        self.sub.pack(anchor="w", padx=24)
+        self.body = ctk.CTkScrollableFrame(w, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=10, pady=(0, 14))
+        self.render()
+
+    def render(self):
+        b = self.body
+        for c in b.winfo_children():
+            c.destroy()
+        reports = extras.read_reports()
+        if not reports:
+            ctk.CTkLabel(b, text="No reports. Either it's perfect, or nobody's told you yet.", font=(FONT, 14),
+                         text_color=MUTED, wraplength=330).pack(pady=50)
+        for r in reports:
+            g = Card(b)
+            g.pack(fill="x", padx=14, pady=(10, 0))
+            h = ctk.CTkFrame(g, fg_color="transparent")
+            h.pack(fill="x", padx=16, pady=(12, 0))
+            ctk.CTkLabel(h, text=r["from"] or "Someone", font=(FONT, 15, "bold"), text_color=FG).pack(side="left")
+            d = ctk.CTkLabel(h, text="Delete", font=(FONT, 14), text_color=RED, cursor="hand2")
+            d.pack(side="right")
+            d.bind("<Button-1>", lambda e, rid=r["id"]: (extras.delete_report(rid), self.render()))
+            when = time.strftime("%b %d, %I:%M %p", time.localtime(r["t"])).replace(" 0", " ")
+            ctk.CTkLabel(g, text=f"{when}  ·  version {r['version']}", font=(FONT, 12), text_color=MUTED,
+                         anchor="w").pack(anchor="w", padx=16)
+            ctk.CTkLabel(g, text=r["text"], font=(FONT, 14), text_color=FG, wraplength=330, justify="left",
+                         anchor="w").pack(anchor="w", padx=16, pady=(6, 4 if r["log"] else 14))
+            if r["log"]:
+                ctk.CTkLabel(g, text="\n".join(r["log"]), font=("Cascadia Mono", 10), text_color=MUTED, wraplength=330,
+                             justify="left", anchor="w").pack(anchor="w", padx=16, pady=(0, 14))
 
 
 # ------------------------------------------------------------------ keybinds
@@ -2087,6 +2385,30 @@ class SettingsWindow:
             wdg.bind("<Button-1>", lambda e: AppMusicWindow(app))
         footer(g)
 
+        def opens(g, title, right, make):
+            f = row(g, title)
+            a = ctk.CTkLabel(f, text=f"{right}  ›" if right else "›", font=(FONT, 15), text_color=MUTED, cursor="hand2")
+            a.pack(side="right")
+            for wdg in (f, a) + tuple(f.winfo_children()):
+                wdg.bind("<Button-1>", lambda e: make(app))
+
+        # my song + wrapped
+        g = group("YOU", "Your song plays when you say “play my song.” Stats stay on this PC and only count what you say "
+                         "after the wake word. Ask for your “mini wrapped” any time.")
+        self.my_song = ctk.StringVar(value=extras.my_song_text())
+        self.my_song_was = self.my_song.get()
+        row(g, "My song", lambda f: ctk.CTkEntry(f, textvariable=self.my_song, width=210, height=32, corner_radius=8,
+                                                 border_width=0, fg_color=CARD2, text_color=FG, font=(FONT, 13)))
+        opens(g, "Voice Wrapped", "", WrappedWindow)
+        self.stats = ctk.BooleanVar(value=cfg.get("KEEP_STATS", "true") == "true")
+        row(g, "Keep stats for Wrapped", lambda f: ctk.CTkSwitch(f, variable=self.stats, **switch))
+        footer(g)
+
+        g = group("HELP")
+        if extras.is_maker():
+            opens(g, "Bug reports", str(len(extras.read_reports())), ReportsWindow)
+        opens(g, "Report a bug", "", ReportWindow)
+
         # startup
         g = group("LOWER THE MUSIC", "Turns down Spotify, then brings it back up. Your game and Discord stay as "
                                      "they are. The amount is for Discord.")
@@ -2173,6 +2495,10 @@ class SettingsWindow:
         cfg["SAY_SIR"] = "true" if self.sir.get() else "false"
         cfg["KEEP_RUNNING"] = "true" if self.keep.get() else "false"
         cfg["START_HIDDEN"] = "true" if self.hidden.get() else "false"
+        cfg["KEEP_STATS"] = "true" if self.stats.get() else "false"
+        mine = self.my_song.get().strip()
+        if mine != self.my_song_was:
+            extras.set_my_song(**({"query": mine} if mine else {}))
         cfg["SONG_CARD"] = "true" if self.card.get() else "false"
         cfg["APP_MUSIC"] = "true" if self.app_music.get() else "false"
         cfg["GLASS"] = "true" if self.glass.get() else "false"
@@ -2238,6 +2564,7 @@ def check_audio():
         import spotify_voice as sv
         w = sv._WinAudio()
         w.refresh()
+        extras._lock_up({"text": "x"})                       # and are the parts for bug reports there?
         result = f"ok: {len(w.voice)} voice, {len(w.music)} music"
     except Exception as e:
         result = f"{e.__class__.__name__}: {e}"
