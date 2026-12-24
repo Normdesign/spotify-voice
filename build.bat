@@ -12,7 +12,7 @@ if not exist .buildenv\Scripts\python.exe (
 )
 call .buildenv\Scripts\activate.bat
 python -m pip install --upgrade pip >nul
-pip install -r requirements.txt pyinstaller "customtkinter==5.2.2" "kokoro-onnx==0.6.1" || goto fail
+pip install -r requirements.txt pyinstaller "customtkinter==5.2.2" "kokoro-onnx==0.6.1" pystray pillow || goto fail
 
 echo.
 echo  Downloading the voice models so the app works offline...
@@ -26,7 +26,7 @@ pyinstaller --noconfirm --clean --windowed --name "Spotify Voice" --icon app.ico
   --hidden-import app --hidden-import spotify_voice --hidden-import pyttsx3.drivers.sapi5 ^
   --collect-all faster_whisper --collect-all ctranslate2 --collect-all openwakeword ^
   --collect-all onnxruntime --collect-all tokenizers --collect-all av ^
-  --collect-all _sounddevice_data --collect-all vosk --collect-submodules comtypes --collect-all customtkinter --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer ^
+  --collect-all _sounddevice_data --collect-all vosk --collect-submodules comtypes --collect-all customtkinter --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer --hidden-import pystray._win32 --collect-submodules pystray ^
   launcher.py || goto fail
 
 echo.

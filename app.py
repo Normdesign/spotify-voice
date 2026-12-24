@@ -65,6 +65,8 @@ DEFAULTS = {
     "JARVIS_SPEED": "0.95",
     "JARVIS_POLISH": "true",
     "SAY_SIR": "true",
+    "KEEP_RUNNING": "true",
+    "START_HIDDEN": "true",
     "CHIME": "true",
     "CHIME_VOLUME": "0.12",
     "LASTFM_API_KEY": "",
@@ -270,12 +272,17 @@ class App:
         except Exception:
             pass
         self._build()
-        root.protocol("WM_DELETE_WINDOW", self.quit)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.tray = None
+        self._tray_tip_shown = False
+        root.after(500, self._start_tray)
         root.after(100, self._pump)
         root.after(4000, self.check_updates)
 
-        if "--minimized" in sys.argv:
-            root.iconify()
+        self.start_hidden = ("--minimized" in sys.argv and self.cfg.get("START_HIDDEN", "true") == "true"
+                             and not self.first_run and self._has_key())
+        if self.start_hidden:
+            root.withdraw()                          # starting with Windows: no window, just the tray icon
         if self.first_run or not self._has_key():
             root.after(300, self._welcome)
         else:
@@ -593,6 +600,9 @@ class App:
                      anchor="w").pack(anchor="w", padx=24, pady=(26, 0))
         ctk.CTkLabel(win, text=f'Start with "{self.wake_name}", then say…', font=(FONT, 13),
                      text_color=MUTED, anchor="w").pack(anchor="w", padx=24, pady=(0, 6))
+        ctk.CTkButton(win, text="Make your own command", height=40, corner_radius=12, fg_color=CARD,
+                      hover_color=CARD2, text_color=BLUE, font=(FONT, 14),
+                      command=lambda: CustomCommandsWindow(self)).pack(fill="x", padx=24, pady=(0, 6))
         body = ctk.CTkScrollableFrame(win, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=10, pady=(0, 14))
         groups = [
@@ -614,12 +624,11 @@ class App:
         ]
         mine = read_custom()
         if mine:
-            groups.insert(0, ("YOURS", [(f'"{i.get("phrase")}"', f'{i.get("type")}: {i.get("value")}')
+            nice = {"play": "Plays", "command": "Runs", "website": "Opens", "app": "Opens",
+                    "say": "Says", "claude": "Claude:"}
+            groups.insert(0, ("YOURS", [(f'"{i.get("phrase")}"',
+                                         f'{nice.get(i.get("type"), "")} {os.path.basename(i.get("value", "")) if i.get("type") == "app" else (i.get("value") or "new chat")}'.strip())
                                         for i in mine]))
-        ctk.CTkButton(win, text="Make your own command", height=40, corner_radius=12, fg_color=CARD,
-                      hover_color=CARD2, text_color=BLUE, font=(FONT, 14),
-                      command=lambda: CustomCommandsWindow(self)).pack(fill="x", padx=24, pady=(0, 6),
-                                                                       before=body)
         for header, rows in groups:
             ctk.CTkLabel(body, text=header, font=(FONT, 11), text_color=MUTED,
                          anchor="w").pack(anchor="w", padx=30, pady=(16, 4))
@@ -636,7 +645,61 @@ class App:
     def open_settings(self):
         SettingsWindow(self)
 
+    # ---------------------------------------------------------- tray (keeps running when closed)
+    def _start_tray(self):
+        try:
+            import pystray
+            from PIL import Image
+            img = Image.open(os.path.join(RES_DIR, "app.ico"))
+        except Exception:
+            if self.start_hidden:                    # no tray support in this build: start minimized
+                self.root.deiconify()
+                self.root.iconify()
+            return
+        call = lambda fn: (lambda icon=None, item=None: self.root.after(0, fn))
+        menu = pystray.Menu(
+            pystray.MenuItem("Open Spotify Voice", call(self.show_window), default=True),
+            pystray.MenuItem(lambda item: "Stop listening" if self.running else "Start listening",
+                             call(self.toggle)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Quit", call(self.quit)),
+        )
+        self.tray = pystray.Icon("SpotifyVoice", img, APP_NAME, menu)
+        self.tray.run_detached()
+
+    def keep_running(self):
+        return self.cfg.get("KEEP_RUNNING", "true") == "true"
+
+    def on_close(self):
+        if self.keep_running():
+            self.hide_to_tray()
+        else:
+            self.quit()
+
+    def hide_to_tray(self):
+        if self.tray:
+            self.root.withdraw()
+            if not self._tray_tip_shown:
+                self._tray_tip_shown = True
+                try:
+                    self.tray.notify("Still listening. Right-click the icon by the clock to open or quit.",
+                                     APP_NAME)
+                except Exception:
+                    pass
+        else:
+            self.root.iconify()                     # fallback: keep running minimized
+
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
     def quit(self):
+        try:
+            if self.tray:
+                self.tray.stop()
+        except Exception:
+            pass
         try:
             if self.engine:
                 self.engine.STOP.set()
@@ -646,6 +709,11 @@ class App:
         os._exit(0)
 
     def restart_app(self):
+        try:
+            if self.tray:
+                self.tray.stop()
+        except Exception:
+            pass
         try:
             if self.engine:
                 self.engine.STOP.set()
@@ -1141,9 +1209,15 @@ class SettingsWindow:
             wdg.bind("<Button-1>", lambda e: CustomCommandsWindow(app))
 
         # startup
-        g = group("GENERAL", f"Opens minimized when your PC starts.  ·  Version {APP_VERSION}")
+        g = group("GENERAL", f"Keep running: closing the window hides it by the clock and it keeps listening. "
+                             f"Start hidden: when Windows starts, no window opens, just the icon by the clock. "
+                             f"Right-click that icon to open or quit.  ·  Version {APP_VERSION}")
+        self.keep = ctk.BooleanVar(value=cfg.get("KEEP_RUNNING", "true") == "true")
+        row(g, "Keep running when closed", lambda f: ctk.CTkSwitch(f, variable=self.keep, **switch))
         self.startup = ctk.BooleanVar(value=startup_enabled())
         row(g, "Start with Windows", lambda f: ctk.CTkSwitch(f, variable=self.startup, **switch))
+        self.hidden = ctk.BooleanVar(value=cfg.get("START_HIDDEN", "true") == "true")
+        row(g, "Start hidden (tray only)", lambda f: ctk.CTkSwitch(f, variable=self.hidden, **switch))
         footer(g)
         ctk.CTkFrame(body, fg_color="transparent", height=12).pack()
 
@@ -1202,6 +1276,8 @@ class SettingsWindow:
         if name:
             cfg["JARVIS_VOICE"], cfg["JARVIS_SPEED"], cfg["JARVIS_POLISH"] = name, speed, polish
         cfg["SAY_SIR"] = "true" if self.sir.get() else "false"
+        cfg["KEEP_RUNNING"] = "true" if self.keep.get() else "false"
+        cfg["START_HIDDEN"] = "true" if self.hidden.get() else "false"
         old_id = cfg.get("SPOTIPY_CLIENT_ID")
         cfg["SPOTIPY_CLIENT_ID"] = self.cid.get().strip()
         cfg["SPOTIPY_CLIENT_SECRET"] = ""
