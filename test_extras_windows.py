@@ -25,7 +25,13 @@ app.GLASS_STATE = 2
 print("starting", flush=True)
 import atexit; atexit.register(lambda: print("python is closing", flush=True))
 def beat(n=0): print("beat", n, root.state(), flush=True); root.after(500, lambda: beat(n + 1))
-root = app.ctk.CTk(); print("window made", flush=True); a = app.App(root); print("app made", flush=True); beat(); root.geometry("430x700+30+0")
+root = app.ctk.CTk(); print("window made", flush=True)
+_app_file, _last = app.__file__, [""]
+_trail = open(os.path.join("shots", "trail.txt"), "w", buffering=1)
+def tracer(f, ev, arg):
+    if f.f_code.co_filename != _app_file: return None if ev != "call" else (tracer if False else None)
+    _trail.write(f"{ev} {f.f_code.co_name}:{f.f_lineno}\n"); return tracer
+sys.settrace(tracer); a = app.App(root); sys.settrace(None); print("app made", flush=True); beat(); root.geometry("430x700+30+0")
 res = {}
 def step1():
     print("step1()", flush=True)
