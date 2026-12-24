@@ -23,7 +23,9 @@ u.WindowFromPoint.argtypes = [P]; u.GetAncestor.argtypes = [ctypes.c_void_p, cty
 def top(w): return u.GetAncestor(w.winfo_id(), 2)
 app.GLASS_STATE = 2
 print("starting", flush=True)
-root = app.ctk.CTk(); a = app.App(root); root.geometry("430x700+30+0")
+import atexit; atexit.register(lambda: print("python is closing", flush=True))
+def beat(n=0): print("beat", n, root.state(), flush=True); root.after(500, lambda: beat(n + 1))
+root = app.ctk.CTk(); print("window made", flush=True); a = app.App(root); print("app made", flush=True); beat(); root.geometry("430x700+30+0")
 res = {}
 def step1():
     print("step1()", flush=True)
@@ -64,4 +66,10 @@ def step4(n):
 def boom(*e):
     import traceback; traceback.print_exception(*e); sys.stderr.flush(); os._exit(1)
 root.report_callback_exception = boom
-root.after(5000, step1); root.after(60000, lambda: os._exit(3)); root.mainloop(); print("window closed by itself", flush=True); _exit(4)
+root.after(5000, step1); root.after(60000, lambda: os._exit(3)); 
+try:
+    root.mainloop(); print("window closed by itself", flush=True)
+except BaseException:
+    traceback.print_exc(file=sys.stdout); sys.stdout.flush()
+_exit(4)
+
