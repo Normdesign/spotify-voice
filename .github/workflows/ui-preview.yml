@@ -4,7 +4,7 @@ name: Look preview
 on:
   push:
     branches: [main]
-    paths: [".github/workflows/ui-preview.yml"]
+    paths: ["test_extras_windows.py", "test_ui_preview.py", ".github/workflows/ui-preview.yml"]
   workflow_dispatch:
 concurrency:
   group: look-preview
