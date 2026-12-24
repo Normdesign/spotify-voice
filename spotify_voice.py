@@ -486,7 +486,18 @@ KEYWORDS = [
     ("pause", {"pause", "stop"}), ("play", {"resume", "unpause", "continue", "keep playing"}),
 ]
 
+# "play it from the beginning", "start from the top", "play this again": the song that's on, not a search.
+# Bare "play again" stays "keep playing".
+_THIS = r"(?:it|this|that|(?:the|this|that) (?:song|track|tune|one))"
+RESTART = re.compile(
+    rf"(?:(?:play|start|restart|begin|take|run|bring|put|go) )?(?:{_THIS} )?(?:(?:back|over|again) )?"
+    rf"(?:from|to) (?:the )?(?:very )?(?:top|beginning|start)(?: of (?:the |this |that )(?:song|track|tune))?(?: again)?(?: please)?"
+    rf"|(?:play|start|run) {_THIS} (?:again|over|over again|back again|one more time|once more|from scratch)(?: please)?")
+
+
 def match_action(text):
+    if RESTART.fullmatch(text):
+        return "restart"
     n = normalize(text)
     for action, phrases in SYNONYMS.items():
         if n and n in {normalize(p) for p in phrases}:

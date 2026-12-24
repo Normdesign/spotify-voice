@@ -750,7 +750,8 @@ class App:
         groups = [
             ("PLAYBACK", [("Play & pause", "play · continue · pause · hold up"),
                           ("Skip", "skip · next · nah next"),
-                          ("Go back", "previous · go back · run it back")]),
+                          ("Go back", "previous · go back"),
+                          ("Start the song over", "restart · from the top · play this again · run it back")]),
             ("VOLUME", [("Up & down", "louder · turn it up · quieter · too loud"),
                         ("Exact", "volume 40 · turn it up 10 percent · lower it by 20%"),
                         ("Mute", "mute · unmute")]),

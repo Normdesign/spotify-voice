@@ -6,7 +6,7 @@ Control Spotify on your Windows PC with your voice. Say **"Hey Jarvis"**, then a
 
 > "Hey Jarvis, play Octane by Don Toliver" · "Hey Jarvis, skip" · "Hey Jarvis, turn it up 10 percent" · "Hey Jarvis, make a playlist based on what I'm listening to"
 
-The wake word and speech recognition run **offline on your PC**. Only the commands themselves go to Spotify.
+The wake word and speech recognition run **offline on your PC**. Your voice never leaves it. The app goes online to control Spotify, find similar songs (Deezer), look up lyrics (LRCLIB), check for updates, and send a bug report if you write one.
 
 ## Download
 
@@ -47,21 +47,34 @@ The key is yours and tied to your own Spotify account. Nothing is shared with an
 | | |
 |---|---|
 | **Play / pause** | play, continue, keep playing · pause, stop, hold up |
-| **Skip** | skip, next, nah next · go back, previous · run it back |
+| **Skip** | skip, next, nah next · go back, previous |
+| **Start over** | restart · from the top · play it from the beginning · play this again · run it back |
 | **Volume** | louder, turn it up, way louder · quieter, too loud · volume 40 · turn it up 10 percent |
 | **Music** | play [song] · play [song] by [artist] · play the album [name] · play some [artist] · play my [name] playlist · play my liked songs · add "on shuffle" |
 | **Playlists** | make a playlist based on what I'm listening to · make me a playlist · make a playlist of my top songs · add "called [name]" |
 | **Loop / shuffle** | loop this song · loop the album · stop looping · shuffle · stop shuffling |
-| **Other** | what's playing · like this song · queue [song] |
+| **Save** | save this · like this song · add this to my [name] playlist |
+| **Find a song** | what's playing · what was that song that goes [some lyrics] · what was that song I heard 20 minutes ago (looks through songs you've played lately) |
+| **Your song** | make this my song · play my song |
+| **Wrapped** | how was my week · show my Voice Wrapped |
+| **Queue** | queue [song] |
 | **Your own** | Make custom commands in Settings: play something, run several commands, open a website or app, or have Jarvis say something |
 
 ## Features
 
-- Wake word: "Hey Jarvis" or type your own
+- Wake word: "Hey Jarvis", or type your own
+- Type commands instead of saying them, or put them on keybinds
+- Custom commands that play something, open an app or website, or run several commands at once
+- Music for apps: pick what plays when an app opens
+- Turns the music down while you give a command, and while people talk in Discord
+- A small song card when you ask what's playing
+- Voice Wrapped: a weekly recap any time, and a yearly one around when Spotify's comes out. Your stats stay on your PC
 - Optional spoken replies in a British "Jarvis"-style voice (offline)
-- Similar-song playlists (free, no account needed)
-- Start with Windows, mic picker, sensitivity slider, soft chime
-- Automatic updates
+- Dark and light mode
+- Runs quietly by the clock, and can start with Windows
+- Updates itself, and has a built-in bug report
+
+Most of these can be changed or turned off in Settings.
 
 ## Build it yourself
 
@@ -69,7 +82,4 @@ On Windows, double-click `build.bat`. It sets up Python 3.12, downloads the voic
 
 ## Releasing an update
 
-1. Change the number in `version.txt` (for example `1.1`) and run `build.bat`.
-2. On GitHub, go to **Releases > Draft a new release**, make a tag matching the version (`v1.1`), attach `Spotify Voice Setup.exe`, and publish.
-
-Everyone's app sees the new release and offers a one-tap update.
+Change the code, raise the number in `version.txt`, and commit to `main`. GitHub builds the installer, tests updating over a running copy, and posts the release. Everyone's app then offers a one-tap update.
