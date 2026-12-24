@@ -279,6 +279,7 @@ class App:
         root.after(600, self.apply_keybinds)
         root.after(100, self._pump)
         root.after(4000, self.check_updates)
+        root.after(500, self._watch_show_request)
 
         self.start_hidden = ("--minimized" in sys.argv and self.cfg.get("START_HIDDEN", "true") == "true"
                              and not self.first_run and self._has_key())
@@ -411,6 +412,9 @@ class App:
         if line.startswith("__UPDATE_READY__"):
             self._run_installer(line[len("__UPDATE_READY__"):])
             return
+        if line.startswith("__UPDATE_PROGRESS__"):
+            self.update_bar.configure(text=f"Downloading update… {line[len('__UPDATE_PROGRESS__'):]}%")
+            return
         if line.startswith("__UPDATE_FAILED__"):
             self.update_bar.configure(text="Update failed — tap to try again", state="normal")
             return
@@ -472,6 +476,14 @@ class App:
             except Exception:
                 pass
         threading.Thread(target=run, daemon=True).start()
+        # the app can sit in the tray for days, so keep looking
+        self.root.after(3 * 60 * 60 * 1000, self.check_updates)
+
+    def _watch_show_request(self):
+        """Opening the app again while it's in the tray brings this window back."""
+        if show_requested():
+            self.show_window()
+        self.root.after(400, self._watch_show_request)
 
     def _show_update(self, payload):
         tag, url = payload.split("|", 1)
@@ -494,9 +506,18 @@ class App:
                 dest = os.path.join(tempfile.gettempdir(), SETUP_NAME)
                 with requests.get(self._update_url, stream=True, timeout=60) as r:
                     r.raise_for_status()
+                    total = int(r.headers.get("content-length") or 0)
+                    got, shown = 0, -1
                     with open(dest, "wb") as f:
                         for chunk in r.iter_content(1 << 20):
                             f.write(chunk)
+                            got += len(chunk)
+                            pct = got * 100 // total if total else 0
+                            if pct != shown:
+                                shown = pct
+                                self.q.put(f"__UPDATE_PROGRESS__{pct}")
+                    if total and got != total:
+                        raise IOError("the download was cut off")
                 self.q.put("__UPDATE_READY__" + dest)
             except Exception as e:
                 self.q.put(f"Update download failed: {e}")
@@ -504,13 +525,34 @@ class App:
         threading.Thread(target=run, daemon=True).start()
 
     def _run_installer(self, path):
+        self.update_bar.configure(text="Installing… the app will reopen by itself")
+        self.root.update_idletasks()
         try:
             if self.engine:
                 self.engine.STOP.set()
         except Exception:
             pass
-        subprocess.Popen([path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"],
-                         close_fds=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI")}
+        if sys.platform.startswith("win"):
+            # any other copy still hiding in the tray would keep files locked and stop the install
+            subprocess.run(["taskkill", "/F", "/IM", "Spotify Voice.exe", "/FI", f"PID ne {os.getpid()}"],
+                           creationflags=0x08000000, capture_output=True)
+            import ctypes
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        # /SILENT shows a progress window, so it's clear that it is still working
+        try:
+            subprocess.Popen([path, "/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS", "/FORCECLOSEAPPLICATIONS",
+                              "/LOG=" + os.path.join(DATA_DIR, "update.log")],
+                             close_fds=True, env=env, cwd=os.path.dirname(path))
+        except Exception as e:
+            self._append(f"Couldn't start the installer: {e}")
+            self.update_bar.configure(text="Update failed — tap to try again", state="normal")
+            return
+        try:
+            if self.tray:
+                self.tray.stop()
+        except Exception:
+            pass
         self.root.destroy()
         os._exit(0)
 
@@ -753,6 +795,7 @@ class App:
         except Exception:
             pass
         args = [sys.executable] if FROZEN else [sys.executable, os.path.abspath(__file__)]
+        args.append("--restarted")
         subprocess.Popen(args, close_fds=True)
         self.root.destroy()
         os._exit(0)
@@ -1541,7 +1584,47 @@ class SettingsWindow:
         self.app.restart_app()
 
 
+# ------------------------------------------------------------------ only one copy at a time
+_instance = {}
+
+
+def claim_single_instance():
+    """True if this is the only copy. Otherwise asks the running copy to show itself."""
+    if not sys.platform.startswith("win"):
+        return True
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.restype = k.CreateEventW.restype = wintypes.HANDLE
+    k.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k.SetEvent.argtypes = k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    show = k.CreateEventW(None, False, False, "SpotifyVoiceShowWindow")
+    # after a settings restart the old copy may need a moment to finish closing
+    end = time.time() + (10 if "--restarted" in sys.argv else 0)
+    while True:
+        m = k.CreateMutexW(None, False, "SpotifyVoiceRunning")
+        if ctypes.get_last_error() != 183:                  # ERROR_ALREADY_EXISTS
+            _instance.update(k=k, mutex=m, show=show)
+            return True
+        k.CloseHandle(m)
+        if time.time() >= end:
+            break
+        time.sleep(0.2)
+    if "--minimized" not in sys.argv:
+        k.SetEvent(show)
+    return False
+
+
+def show_requested():
+    return bool(_instance) and _instance["k"].WaitForSingleObject(_instance["show"], 0) == 0
+
+
 def main():
+    if not claim_single_instance():
+        return
     root = ctk.CTk()
     App(root)
     root.mainloop()

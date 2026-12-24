@@ -48,3 +48,15 @@ Type: filesandordirs; Name: "{userappdata}\Spotify Voice\code"
 Filename: "{app}\{#AppExe}"; Description: "Open Spotify Voice now"; Flags: nowait postinstall skipifsilent
 ; after an automatic (silent) update, reopen the app
 Filename: "{app}\{#AppExe}"; Flags: nowait; Check: WizardSilent
+
+[Code]
+// Closing the app's window only hides it in the tray, so a running copy would keep its
+// files locked and the install would give up. Stop every copy before files are checked.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM "{#AppExe}"', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(800);
+  Result := '';
+end;
