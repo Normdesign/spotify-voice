@@ -1,0 +1,1225 @@
+"""
+Spotify Voice - desktop app.
+
+A small window around the voice engine (spotify_voice.py): sign in with
+Spotify, see what it heard, change settings, start with Windows.
+"""
+
+import os
+import re
+import sys
+import time
+import queue
+import threading
+import subprocess
+import webbrowser
+import math
+import tkinter as tk
+from tkinter import messagebox
+import customtkinter as ctk
+
+APP_NAME = "Spotify Voice"
+
+# Each person connects their own free Spotify developer key during setup,
+# so nothing personal is built into the app.
+DEFAULT_CLIENT_ID = ""
+REDIRECT_URI = "http://127.0.0.1:8888/callback"
+
+DATA_DIR = os.path.join(os.getenv("APPDATA") or os.path.expanduser("~"), APP_NAME)
+os.makedirs(DATA_DIR, exist_ok=True)
+os.environ["SV_DATA_DIR"] = DATA_DIR
+ENV_PATH = os.path.join(DATA_DIR, ".env")
+
+FROZEN = getattr(sys, "frozen", False)
+RES_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+def _read_res(name, default=""):
+    for folder in (RES_DIR, os.path.dirname(os.path.abspath(__file__))):
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as f:
+                return f.read().strip()
+        except Exception:
+            pass
+    return default
+
+
+APP_VERSION = _read_res("version.txt", "1.0")
+GITHUB_REPO = _read_res("update_repo.txt", "")          # "username/spotify-voice"
+SETUP_NAME = "Spotify Voice Setup.exe"
+
+DEFAULTS = {
+    "SPOTIPY_CLIENT_ID": DEFAULT_CLIENT_ID,
+    "SPOTIPY_CLIENT_SECRET": "",
+    "SPOTIPY_REDIRECT_URI": REDIRECT_URI,
+    "WAKE_WORD": "hey_jarvis",
+    "WAKE_THRESHOLD": "0.5",
+    "WHISPER_MODEL": "base.en",
+    "MIC_INDEX": "",
+    "SPOTIFY_DEVICE_NAME": "",
+    "DUCK_VOLUME": "20",
+    "VOLUME_STEP": "15",
+    "SPEAK_REPLIES": "false",
+    "VOICE": "jarvis",
+    "JARVIS_VOICE": "bm_daniel:0.65,bm_fable:0.35",
+    "JARVIS_SPEED": "0.95",
+    "JARVIS_POLISH": "true",
+    "SAY_SIR": "true",
+    "CHIME": "true",
+    "CHIME_VOLUME": "0.12",
+    "LASTFM_API_KEY": "",
+}
+
+WAKE_WORDS = {"Hey Jarvis": "hey_jarvis"}
+
+# colours
+# Apple-style dark palette (iOS system colours)
+BG = "#000000"
+CARD = "#1c1c1e"
+CARD2 = "#2c2c2e"
+LINE = "#38383a"
+FG = "#ffffff"
+MUTED = "#8e8e93"
+GREEN = "#30d158"
+GREEN_DK = "#28b04b"
+AMBER = "#ff9f0a"
+RED = "#ff453a"
+BLUE = "#0a84ff"
+GREY = "#48484a"
+FONT = "Segoe UI Variable Display"   # closest Windows match to Apple's SF Pro
+
+
+# ------------------------------------------------------------------ settings file
+def read_env():
+    cfg = dict(DEFAULTS)
+    if os.path.exists(ENV_PATH):
+        with open(ENV_PATH, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    cfg[k.strip()] = v.strip()
+    return cfg
+
+
+def write_env(cfg):
+    with open(ENV_PATH, "w", encoding="utf-8") as f:
+        f.write("# Spotify Voice settings (edit in the app's Settings)\n")
+        for k, v in cfg.items():
+            f.write(f"{k}={v}\n")
+
+
+# ------------------------------------------------------------------ start with Windows
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def launch_command(extra=""):
+    if FROZEN:
+        return f'"{sys.executable}" {extra}'.strip()
+    pyw = sys.executable.replace("python.exe", "pythonw.exe")
+    return f'"{pyw}" "{os.path.abspath(__file__)}" {extra}'.strip()
+
+
+def startup_enabled():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_NAME)
+            return True
+    except Exception:
+        return False
+
+
+def set_startup(on):
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, launch_command("--minimized"))
+            else:
+                try:
+                    winreg.DeleteValue(k, APP_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
+# ------------------------------------------------------------------ output capture
+class QueueWriter:
+    """Sends print() output from the engine into the app's activity log."""
+
+    def __init__(self, q):
+        self.q = q
+        self.buf = ""
+
+    def write(self, s):
+        self.buf += s
+        while "\n" in self.buf:
+            line, self.buf = self.buf.split("\n", 1)
+            if line.strip():
+                self.q.put(line.rstrip())
+
+    def flush(self):
+        pass
+
+
+# ------------------------------------------------------------------ status orb
+class Orb:
+    """Animated circle in the middle of the window that shows what the app is doing."""
+
+    SIZE = 210
+
+    def __init__(self, parent):
+        self.c = tk.Canvas(parent, width=self.SIZE, height=self.SIZE, bg=BG,
+                           highlightthickness=0, bd=0)
+        self.state = "starting"
+        self.t = 0.0
+        self._tick()
+
+    def set(self, state):
+        self.state = state
+
+    @staticmethod
+    def _mix(c1, c2, a):
+        a = max(0.0, min(1.0, a))
+        h1 = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+        h2 = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+        return "#%02x%02x%02x" % tuple(int(x + (y - x) * a) for x, y in zip(h1, h2))
+
+    def _tick(self):
+        c, S = self.c, self.SIZE
+        cx = cy = S / 2
+        c.delete("all")
+        color = {"listening": GREEN, "hearing": BLUE, "starting": AMBER, "loading": AMBER,
+                 "stopped": GREY, "problem": RED}.get(self.state, GREY)
+        speed = {"hearing": 2.2, "listening": 0.55}.get(self.state, 1.0)
+        self.t += 0.033 * speed
+        pulse = 0.5 + 0.5 * math.sin(self.t * 2 * math.pi)
+        active = self.state in ("listening", "hearing")
+
+        # soft glow: many faint circles, brightest in the middle
+        glow = 40 + (18 * pulse if active else 6)
+        steps = 18
+        for i in range(steps, 0, -1):
+            f = i / steps
+            r = 50 + glow * f
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="",
+                          fill=self._mix(BG, color, (1 - f) ** 2.2 * (0.55 if active else 0.3)))
+        if self.state == "hearing":                       # second hue swirling, Siri style
+            ox, oy = 10 * math.cos(self.t * 5), 10 * math.sin(self.t * 5)
+            for i in range(10, 0, -1):
+                r = 30 + 34 * i / 10
+                c.create_oval(cx + ox - r, cy + oy - r, cx + ox + r, cy + oy + r, outline="",
+                              fill=self._mix(BG, GREEN, (1 - i / 10) ** 2 * 0.5))
+        if self.state in ("starting", "loading"):
+            start = (self.t * 300) % 360
+            c.create_arc(cx - 62, cy - 62, cx + 62, cy + 62, start=start, extent=70,
+                         style="arc", outline=color, width=3)
+
+        # core with a subtle top highlight
+        r = 46
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="", fill=color)
+        c.create_oval(cx - r + 8, cy - r + 4, cx + r - 8, cy - 2, outline="",
+                      fill=self._mix(color, "#ffffff", 0.12))
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=self._mix(color, "#ffffff", 0.25), width=1)
+
+        # white microphone glyph
+        ink = "#ffffff"
+        c.create_rectangle(cx - 8, cy - 20, cx + 8, cy + 4, fill=ink, outline=ink)
+        c.create_oval(cx - 8, cy - 28, cx + 8, cy - 12, fill=ink, outline=ink)
+        c.create_oval(cx - 8, cy - 4, cx + 8, cy + 12, fill=ink, outline=ink)
+        c.create_arc(cx - 16, cy - 13, cx + 16, cy + 17, start=180, extent=180,
+                     style="arc", outline=ink, width=3)
+        c.create_line(cx, cy + 17, cx, cy + 25, fill=ink, width=3)
+        c.create_line(cx - 9, cy + 26, cx + 9, cy + 26, fill=ink, width=3, capstyle="round")
+        if self.state == "stopped":
+            c.create_line(cx - 20, cy - 26, cx + 20, cy + 30, fill=ink, width=4, capstyle="round")
+
+        c.after(33, self._tick)
+
+
+# ------------------------------------------------------------------ the app
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.q = queue.Queue()
+        self.engine = None
+        self.thread = None
+        self.running = False
+        self.user = ""
+        self._revert_job = None
+        self.log_visible = False
+
+        sys.stdout = QueueWriter(self.q)
+        sys.stderr = QueueWriter(self.q)
+
+        self.first_run = not os.path.exists(ENV_PATH)
+        self.cfg = read_env()
+        if self.first_run:
+            write_env(self.cfg)
+
+        ctk.set_appearance_mode("dark")
+        root.title(APP_NAME)
+        root.configure(fg_color=BG)
+        root.geometry("430x760")
+        root.minsize(400, 640)
+        try:
+            root.iconbitmap(os.path.join(RES_DIR, "app.ico"))
+        except Exception:
+            pass
+        self._build()
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        root.after(100, self._pump)
+        root.after(4000, self.check_updates)
+
+        if "--minimized" in sys.argv:
+            root.iconify()
+        if self.first_run or not self._has_key():
+            root.after(300, self._welcome)
+        else:
+            root.after(300, self.start)
+
+    # ---------------------------------------------------------- layout
+    def _build(self):
+        r = self.root
+
+        top = ctk.CTkFrame(r, fg_color="transparent")
+        top.pack(fill="x", padx=24, pady=(26, 0))
+        ctk.CTkLabel(top, text=APP_NAME, font=(FONT, 30, "bold"), text_color=FG,
+                     anchor="w").pack(anchor="w")
+        self.account = ctk.CTkLabel(top, text="Not signed in", font=(FONT, 13), text_color=MUTED,
+                                    anchor="w")
+        self.account.pack(anchor="w")
+
+        # orb + status
+        mid = ctk.CTkFrame(r, fg_color="transparent")
+        mid.pack(fill="x", pady=(12, 0))
+        self.orb = Orb(mid)
+        self.orb.c.pack()
+        self.status = ctk.CTkLabel(mid, text="Starting…", font=(FONT, 22, "bold"), text_color=FG)
+        self.status.pack(pady=(2, 0))
+        self.hint = ctk.CTkLabel(mid, text="", font=(FONT, 13), text_color=MUTED)
+        self.hint.pack()
+        self._update_hint()
+
+        # last command card
+        ctk.CTkLabel(r, text="LAST COMMAND", font=(FONT, 11), text_color=MUTED,
+                     anchor="w").pack(anchor="w", padx=40, pady=(22, 4))
+        card = ctk.CTkFrame(r, fg_color=CARD, corner_radius=14, border_width=0)
+        card.pack(fill="x", padx=24)
+        ctk.CTkFrame(card, fg_color="transparent", height=10).pack()
+        self.heard = ctk.CTkLabel(card, text="Nothing yet", font=(FONT, 17, "bold"), text_color=FG,
+                                  wraplength=360, justify="left", anchor="w")
+        self.heard.pack(anchor="w", fill="x", padx=18, pady=(4, 0))
+        self.action = ctk.CTkLabel(card, text="", font=(FONT, 13), text_color=GREEN,
+                                   wraplength=360, justify="left", anchor="w")
+        self.action.pack(anchor="w", fill="x", padx=18, pady=(2, 14))
+
+        # buttons
+        row = ctk.CTkFrame(r, fg_color="transparent")
+        row.pack(fill="x", padx=24, pady=(20, 0))
+        self.toggle_btn = ctk.CTkButton(row, text="Stop listening", height=50, corner_radius=14,
+                                        font=(FONT, 16, "bold"), fg_color=CARD, hover_color=CARD2,
+                                        text_color=RED, command=self.toggle)
+        self.toggle_btn.pack(fill="x")
+        row2 = ctk.CTkFrame(r, fg_color="transparent")
+        row2.pack(fill="x", padx=24, pady=(10, 0))
+        row2.grid_columnconfigure((0, 1), weight=1)
+        ctk.CTkButton(row2, text="Settings", height=46, corner_radius=14, font=(FONT, 15),
+                      fg_color=CARD, hover_color=CARD2, text_color=BLUE,
+                      command=self.open_settings).grid(row=0, column=0, sticky="ew", padx=(0, 5))
+        ctk.CTkButton(row2, text="Commands", height=46, corner_radius=14, font=(FONT, 15),
+                      fg_color=CARD, hover_color=CARD2, text_color=BLUE,
+                      command=self.open_commands).grid(row=0, column=1, sticky="ew", padx=(5, 0))
+
+        # activity (hidden until asked for)
+        self.log_btn = ctk.CTkButton(r, text="Show activity", fg_color="transparent", hover_color=BG,
+                                     text_color=BLUE, font=(FONT, 13), height=28,
+                                     command=self.toggle_log)
+        self.log_btn.pack(pady=(14, 0))
+        self.log = ctk.CTkTextbox(r, fg_color=CARD, text_color=MUTED, corner_radius=14,
+                                  font=("Cascadia Mono", 11), height=150, border_width=0, wrap="word")
+        self.log.configure(state="disabled")
+
+    def toggle_log(self):
+        self.log_visible = not self.log_visible
+        if self.log_visible:
+            self.log.pack(fill="both", expand=True, padx=24, pady=(4, 20))
+            self.log_btn.configure(text="Hide activity")
+            self.root.geometry(f"{self.root.winfo_width()}x{max(self.root.winfo_height(), 880)}")
+        else:
+            self.log.pack_forget()
+            self.log_btn.configure(text="Show activity")
+
+    def _update_hint(self):
+        wake = next((k for k, v in WAKE_WORDS.items() if v == self.cfg.get("WAKE_WORD")),
+                    self.cfg.get("WAKE_WORD", "").replace("_", " ").title())
+        self.wake_name = wake
+        self.hint.configure(text=f'Say "{wake}", then a command')
+
+    def set_status(self, text, state):
+        self.status.configure(text=text)
+        self.orb.set(state)
+
+    # ---------------------------------------------------------- log handling
+    def _append(self, line):
+        self.log.configure(state="normal")
+        self.log.insert("end", line + "\n")
+        if int(self.log.index("end-1c").split(".")[0]) > 600:
+            self.log.delete("1.0", "100.0")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _pump(self):
+        try:
+            while True:
+                self._handle_line(self.q.get_nowait())
+        except queue.Empty:
+            pass
+        self.root.after(100, self._pump)
+
+    def _revert_later(self, ms=2000):
+        if self._revert_job:
+            self.root.after_cancel(self._revert_job)
+        self._revert_job = self.root.after(
+            ms, lambda: self.running and self.set_status("Listening", "listening"))
+
+    def _handle_line(self, line):
+        if line.startswith("__ENGINE_EXIT__"):
+            self._engine_ended(line[len("__ENGINE_EXIT__"):])
+            return
+        if line.startswith("__UPDATE__"):
+            self._show_update(line[len("__UPDATE__"):])
+            return
+        if line.startswith("__UPDATE_READY__"):
+            self._run_installer(line[len("__UPDATE_READY__"):])
+            return
+        if line.startswith("__UPDATE_FAILED__"):
+            self.update_bar.configure(text="Update failed — tap to try again", state="normal")
+            return
+        self._append(line)
+        if getattr(self, "onboard", None):
+            self.onboard.on_line(re.sub(r"^\[\d\d:\d\d:\d\d\]\s*", "", line))
+        msg = re.sub(r"^\[\d\d:\d\d:\d\d\]\s*", "", line)
+        if msg.startswith("Connecting to Spotify"):
+            self.set_status("Signing in to Spotify…", "starting")
+        elif msg.startswith("Signed in to Spotify as"):
+            self.user = msg.split(" as ", 1)[1]
+            self.account.configure(text=f"Signed in as {self.user}")
+        elif msg.startswith("Loading") or msg.startswith("Calibrating") or msg.startswith("Using mic"):
+            self.set_status("Getting ready…", "loading")
+        elif msg.startswith("Ready"):
+            self.set_status("Listening", "listening")
+        elif msg.startswith("Wake word"):
+            self.set_status("I'm listening…", "hearing")
+        elif msg.startswith("Heard:"):
+            self.heard.configure(text=msg[6:].strip().strip('"').capitalize())
+            self.action.configure(text="")
+            self._revert_later()
+        elif msg.startswith("No command heard"):
+            self.heard.configure(text="Didn't catch that")
+            self.action.configure(text="")
+            self._revert_later()
+        elif msg.startswith("»"):
+            if not self.action.cget("text"):
+                self.action.configure(text=msg[1:].strip())
+        elif re.match(r"(Playing|Made and playing|Volume|Shuffle|Repeat|Looping|Saved)", msg):
+            self.action.configure(text=msg)
+        elif msg.startswith("Stopped"):
+            self.set_status("Paused", "stopped")
+        elif msg.startswith("Warning: the mic is sending pure silence"):
+            self.action.configure(text="Your mic is silent — check Windows mic privacy, or pick your mic in Settings.",
+                                  text_color=AMBER)
+
+    # ---------------------------------------------------------- updates
+    @staticmethod
+    def _ver(t):
+        return tuple(int(x) for x in re.findall(r"\d+", t)[:4]) or (0,)
+
+    def check_updates(self):
+        if not GITHUB_REPO or "/" not in GITHUB_REPO or "YOUR_" in GITHUB_REPO:
+            return
+
+        def run():
+            try:
+                import requests
+                r = requests.get(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                                 timeout=10, headers={"Accept": "application/vnd.github+json"})
+                if not r.ok:
+                    return
+                data = r.json()
+                tag = data.get("tag_name", "")
+                asset = next((a for a in data.get("assets", []) if a.get("name", "").lower().endswith(".exe")), None)
+                if asset and self._ver(tag) > self._ver(APP_VERSION):
+                    self.q.put(f"__UPDATE__{tag}|{asset['browser_download_url']}")
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    def _show_update(self, payload):
+        tag, url = payload.split("|", 1)
+        self._update_url = url
+        if getattr(self, "update_bar", None):
+            return
+        self.update_bar = ctk.CTkButton(self.root, text=f"Update available ({tag}) — tap to install",
+                                        height=38, corner_radius=12, fg_color=BLUE, hover_color="#0870d8",
+                                        text_color="#ffffff", font=(FONT, 14, "bold"),
+                                        command=self.install_update)
+        self.update_bar.pack(fill="x", padx=24, pady=(12, 0), after=self.account.master)
+
+    def install_update(self):
+        self.update_bar.configure(text="Downloading update…", state="disabled")
+
+        def run():
+            try:
+                import requests
+                import tempfile
+                dest = os.path.join(tempfile.gettempdir(), SETUP_NAME)
+                with requests.get(self._update_url, stream=True, timeout=60) as r:
+                    r.raise_for_status()
+                    with open(dest, "wb") as f:
+                        for chunk in r.iter_content(1 << 20):
+                            f.write(chunk)
+                self.q.put("__UPDATE_READY__" + dest)
+            except Exception as e:
+                self.q.put(f"Update download failed: {e}")
+                self.q.put("__UPDATE_FAILED__")
+        threading.Thread(target=run, daemon=True).start()
+
+    def _run_installer(self, path):
+        try:
+            if self.engine:
+                self.engine.STOP.set()
+        except Exception:
+            pass
+        subprocess.Popen([path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"],
+                         close_fds=True)
+        self.root.destroy()
+        os._exit(0)
+
+    # ---------------------------------------------------------- engine
+    def _load_engine(self):
+        if self.engine is None:
+            import spotify_voice as sv
+            self.engine = sv
+
+            def gui_log(msg):
+                self.q.put(time.strftime("[%H:%M:%S] ") + str(msg))
+            sv.log = gui_log
+        return self.engine
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        self.toggle_btn.configure(text="Stop listening", fg_color=CARD, hover_color=CARD2, text_color=RED)
+        self.set_status("Starting…", "starting")
+
+        def run():
+            reason = ""
+            try:
+                sv = self._load_engine()
+                sv.STOP.clear()
+                sv.main()
+            except SystemExit:
+                reason = "exit"
+            except Exception as e:
+                text = str(e)
+                if "registered" in text.lower() or "403" in text:
+                    reason = "notallowed"
+                else:
+                    reason = "error:" + text[:300]
+                self.q.put(f"Error: {text[:500]}")
+            self.q.put("__ENGINE_EXIT__" + reason)
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.engine:
+            self.engine.STOP.set()
+        self.running = False
+        self._show_start_button()
+        self.set_status("Pausing…", "loading")
+
+    def _show_start_button(self):
+        self.toggle_btn.configure(text="Start listening", fg_color=GREEN, hover_color=GREEN_DK,
+                                  text_color="#ffffff")
+
+    def toggle(self):
+        if self.running:
+            self.stop()
+        else:
+            self.start()
+
+    def _engine_ended(self, reason):
+        was_running = self.running
+        self.running = False
+        self._show_start_button()
+        if getattr(self, "onboard", None):
+            self.onboard.on_exit(reason)
+        if reason == "notallowed":
+            self.set_status("Not allowed yet", "problem")
+            messagebox.showwarning(
+                APP_NAME,
+                "Spotify says this account isn't allowed to use this key.\n\n"
+                "Make sure you're signing in with the same Spotify account you used "
+                "to create the key on developer.spotify.com.\n\n"
+                "You can paste a different Client ID in Settings.")
+        elif reason.startswith("error") or reason == "exit":
+            if was_running:
+                self.set_status("Something went wrong", "problem")
+                self.heard.configure(text="Couldn't start")
+                self.action.configure(text="Open “Show activity” below for details.", text_color=AMBER)
+        else:
+            self.set_status("Paused", "stopped")
+
+    # ---------------------------------------------------------- dialogs
+    def _has_key(self):
+        cid = self.cfg.get("SPOTIPY_CLIENT_ID", "").strip()
+        return bool(re.fullmatch(r"[0-9a-fA-F]{32}", cid))
+
+    def _welcome(self):
+        self.onboard = Onboarding(self)
+
+    def open_commands(self):
+        win = ctk.CTkToplevel(self.root, fg_color=BG)
+        win.title("Commands")
+        win.geometry("430x700")
+        win.after(200, win.lift)
+        ctk.CTkLabel(win, text="Commands", font=(FONT, 30, "bold"), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=24, pady=(26, 0))
+        ctk.CTkLabel(win, text=f'Start with "{self.wake_name}", then say…', font=(FONT, 13),
+                     text_color=MUTED, anchor="w").pack(anchor="w", padx=24, pady=(0, 6))
+        body = ctk.CTkScrollableFrame(win, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=10, pady=(0, 14))
+        groups = [
+            ("PLAYBACK", [("Play & pause", "play · continue · pause · hold up"),
+                          ("Skip", "skip · next · nah next"),
+                          ("Go back", "previous · go back · run it back")]),
+            ("VOLUME", [("Up & down", "louder · turn it up · quieter · too loud"),
+                        ("Exact", "volume 40 · turn it up 10 percent · lower it by 20%"),
+                        ("Mute", "mute · unmute")]),
+            ("MUSIC", [("Songs", "play [song] · play [song] by [artist]"),
+                       ("Albums & artists", "play the album [name] · play some [artist]"),
+                       ("Your library", "play my [name] playlist · play my liked songs"),
+                       ("Shuffle", "shuffle · mix it up · stop shuffling · add “on shuffle”"),
+                       ("Loop", "loop this song · loop the album · stop looping")]),
+            ("PLAYLISTS", [("Like this song", "make a playlist based on what I'm listening to"),
+                           ("Your mix", "make me a playlist · make a playlist of my top songs"),
+                           ("Name it", "add “called [name]”")]),
+            ("OTHER", [("Info", "what's playing"), ("Save", "like this song"), ("Queue", "queue [song]")]),
+        ]
+        mine = read_custom()
+        if mine:
+            groups.insert(0, ("YOURS", [(f'"{i.get("phrase")}"', f'{i.get("type")}: {i.get("value")}')
+                                        for i in mine]))
+        ctk.CTkButton(win, text="Make your own command", height=40, corner_radius=12, fg_color=CARD,
+                      hover_color=CARD2, text_color=BLUE, font=(FONT, 14),
+                      command=lambda: CustomCommandsWindow(self)).pack(fill="x", padx=24, pady=(0, 6),
+                                                                       before=body)
+        for header, rows in groups:
+            ctk.CTkLabel(body, text=header, font=(FONT, 11), text_color=MUTED,
+                         anchor="w").pack(anchor="w", padx=30, pady=(16, 4))
+            g = ctk.CTkFrame(body, fg_color=CARD, corner_radius=14)
+            g.pack(fill="x", padx=14)
+            for i, (title, examples) in enumerate(rows):
+                if i:
+                    tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+                ctk.CTkLabel(g, text=title, font=(FONT, 15), text_color=FG,
+                             anchor="w").pack(anchor="w", padx=16, pady=(10, 0))
+                ctk.CTkLabel(g, text=examples, font=(FONT, 13), text_color=MUTED, anchor="w",
+                             justify="left", wraplength=330).pack(anchor="w", padx=16, pady=(0, 10))
+
+    def open_settings(self):
+        SettingsWindow(self)
+
+    def quit(self):
+        try:
+            if self.engine:
+                self.engine.STOP.set()
+        except Exception:
+            pass
+        self.root.destroy()
+        os._exit(0)
+
+    def restart_app(self):
+        try:
+            if self.engine:
+                self.engine.STOP.set()
+        except Exception:
+            pass
+        args = [sys.executable] if FROZEN else [sys.executable, os.path.abspath(__file__)]
+        subprocess.Popen(args, close_fds=True)
+        self.root.destroy()
+        os._exit(0)
+
+
+CUSTOM_PATH = os.path.join(DATA_DIR, "custom_commands.json")
+CUSTOM_KINDS = {
+    "Play music": ("play", "e.g. my gym playlist on shuffle", "Plays"),
+    "Run commands": ("command", "e.g. volume 30 then shuffle off", "Runs"),
+    "Open a website": ("website", "e.g. youtube.com", "Opens"),
+    "Open an app or file": ("app", "Click Browse to pick it", "Opens"),
+    "Say something": ("say", "e.g. Good morning, sir", "Says"),
+}
+
+
+def read_custom():
+    import json
+    try:
+        with open(CUSTOM_PATH, encoding="utf-8") as f:
+            return [d for d in json.load(f) if isinstance(d, dict)]
+    except Exception:
+        return []
+
+
+def write_custom(items):
+    import json
+    with open(CUSTOM_PATH, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2)
+
+
+class CustomCommandsWindow:
+    """Make your own voice commands: 'when I say X, do Y'."""
+
+    def __init__(self, app):
+        self.app = app
+        w = self.win = ctk.CTkToplevel(app.root, fg_color=BG)
+        w.title("Custom Commands")
+        w.geometry("430x760")
+        w.after(200, w.lift)
+        ctk.CTkLabel(w, text="Custom Commands", font=(FONT, 30, "bold"), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=24, pady=(26, 0))
+        ctk.CTkLabel(w, text=f'Say "{app.wake_name}", then your phrase. Changes work right away.',
+                     font=(FONT, 13), text_color=MUTED, anchor="w", wraplength=380,
+                     justify="left").pack(anchor="w", padx=24, pady=(0, 4))
+        self.body = ctk.CTkScrollableFrame(w, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=10, pady=(0, 14))
+        self.render()
+
+    def render(self):
+        for c in self.body.winfo_children():
+            c.destroy()
+        b = self.body
+        items = read_custom()
+
+        ctk.CTkLabel(b, text="YOUR COMMANDS", font=(FONT, 11), text_color=MUTED,
+                     anchor="w").pack(anchor="w", padx=30, pady=(14, 4))
+        g = ctk.CTkFrame(b, fg_color=CARD, corner_radius=14)
+        g.pack(fill="x", padx=14)
+        if not items:
+            ctk.CTkLabel(g, text="None yet. Make one below.", font=(FONT, 14), text_color=MUTED,
+                         anchor="w").pack(anchor="w", padx=16, pady=14)
+        verbs = {v[0]: (k, v[2]) for k, v in CUSTOM_KINDS.items()}
+        for i, item in enumerate(items):
+            if i:
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+            f = ctk.CTkFrame(g, fg_color="transparent")
+            f.pack(fill="x", padx=16, pady=9)
+            t = ctk.CTkFrame(f, fg_color="transparent")
+            t.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(t, text=f'"{item.get("phrase", "")}"', font=(FONT, 15), text_color=FG,
+                         anchor="w").pack(anchor="w")
+            verb = verbs.get(item.get("type"), ("", "Does"))[1]
+            val = item.get("value", "")
+            if item.get("type") == "app":
+                val = os.path.basename(val) or val
+            ctk.CTkLabel(t, text=f"{verb} {val}", font=(FONT, 12), text_color=MUTED, anchor="w",
+                         wraplength=270, justify="left").pack(anchor="w")
+            d = ctk.CTkLabel(f, text="Delete", font=(FONT, 14), text_color=RED, cursor="hand2")
+            d.pack(side="right")
+            d.bind("<Button-1>", lambda e, idx=i: self.delete(idx))
+
+        # new command form
+        ctk.CTkLabel(b, text="NEW COMMAND", font=(FONT, 11), text_color=MUTED,
+                     anchor="w").pack(anchor="w", padx=30, pady=(22, 4))
+        g = ctk.CTkFrame(b, fg_color=CARD, corner_radius=14)
+        g.pack(fill="x", padx=14)
+        entry = dict(fg_color=CARD2, border_width=0, corner_radius=8, height=36, font=(FONT, 13),
+                     text_color=FG, placeholder_text_color=MUTED)
+        ctk.CTkLabel(g, text="When I say", font=(FONT, 15), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=16, pady=(12, 4))
+        self.phrase_entry = ctk.CTkEntry(g, placeholder_text="e.g. gym time", **entry)
+        self.phrase_entry.pack(fill="x", padx=16)
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0), pady=(12, 0))
+        row = ctk.CTkFrame(g, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(10, 4))
+        ctk.CTkLabel(row, text="Do this", font=(FONT, 15), text_color=FG).pack(side="left")
+        self.kind = ctk.StringVar(value="Play music")
+        ctk.CTkOptionMenu(row, variable=self.kind, values=list(CUSTOM_KINDS), width=190,
+                          dynamic_resizing=False, command=lambda _: self._kind_changed(),
+                          fg_color=CARD2, button_color=CARD2, button_hover_color=LINE, text_color=FG,
+                          dropdown_fg_color=CARD2, dropdown_hover_color=LINE, corner_radius=8,
+                          font=(FONT, 13), dropdown_font=(FONT, 13), height=30).pack(side="right")
+        vrow = ctk.CTkFrame(g, fg_color="transparent")
+        vrow.pack(fill="x", padx=16, pady=(4, 14))
+        self.value_entry = ctk.CTkEntry(vrow, placeholder_text=CUSTOM_KINDS["Play music"][1], **entry)
+        self.value_entry.pack(side="left", fill="x", expand=True)
+        self.browse = ctk.CTkButton(vrow, text="Browse", width=80, height=36, corner_radius=8,
+                                    fg_color=CARD2, hover_color=LINE, text_color=BLUE, font=(FONT, 13),
+                                    command=self._browse)
+        self.err = ctk.CTkLabel(b, text="", font=(FONT, 12), text_color=RED, anchor="w")
+        self.err.pack(anchor="w", padx=30, pady=(4, 0))
+        ctk.CTkButton(b, text="Add command", height=46, corner_radius=14, fg_color=GREEN,
+                      hover_color=GREEN_DK, text_color="#ffffff", font=(FONT, 15, "bold"),
+                      command=self.add).pack(fill="x", padx=14, pady=(8, 10))
+        self._kind_changed()
+
+    def _kind_changed(self):
+        kind, hint, _ = CUSTOM_KINDS[self.kind.get()]
+        self.value_entry.configure(placeholder_text=hint)
+        if kind == "app":
+            self.browse.pack(side="right", padx=(8, 0))
+        else:
+            self.browse.pack_forget()
+
+    def _browse(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.win, title="Pick an app or file")
+        if path:
+            self.value_entry.delete(0, "end")
+            self.value_entry.insert(0, os.path.normpath(path))
+
+    def add(self):
+        phrase = re.sub(r"\s+", " ", self.phrase_entry.get().strip().lower())
+        value = self.value_entry.get().strip()
+        kind = CUSTOM_KINDS[self.kind.get()][0]
+        if not phrase:
+            self.err.configure(text="Type what you want to say.")
+            return
+        if not value:
+            self.err.configure(text="Fill in what it should do.")
+            return
+        items = [i for i in read_custom() if i.get("phrase") != phrase]
+        items.append({"phrase": phrase, "type": kind, "value": value})
+        write_custom(items)
+        self.render()
+
+    def delete(self, idx):
+        items = read_custom()
+        if 0 <= idx < len(items):
+            items.pop(idx)
+            write_custom(items)
+        self.render()
+
+
+class Onboarding:
+    """First-run setup: welcome, sign in to Spotify, try a command."""
+
+    def __init__(self, app):
+        self.app = app
+        w = self.win = ctk.CTkToplevel(app.root, fg_color=BG)
+        w.title("Set up Spotify Voice")
+        w.geometry("430x660")
+        w.resizable(False, False)
+        w.transient(app.root)
+        w.after(200, w.lift)
+        w.protocol("WM_DELETE_WINDOW", self.finish)
+        self.page = 0
+        self.signed_in = False
+        self.body = ctk.CTkFrame(w, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=28, pady=(28, 0))
+        self.dots = ctk.CTkLabel(w, text="", font=(FONT, 18), text_color=MUTED)
+        self.dots.pack(pady=(0, 6))
+        self.btn = ctk.CTkButton(w, text="", height=50, corner_radius=14, fg_color=GREEN,
+                                 hover_color=GREEN_DK, text_color="#ffffff", font=(FONT, 16, "bold"),
+                                 command=self.next)
+        self.btn.pack(fill="x", padx=28, pady=(0, 24))
+        self.show(0)
+
+    def _clear(self):
+        for c in self.body.winfo_children():
+            c.destroy()
+
+    def _title(self, text, sub):
+        ctk.CTkLabel(self.body, text=text, font=(FONT, 28, "bold"), text_color=FG, anchor="w",
+                     justify="left", wraplength=370).pack(anchor="w")
+        ctk.CTkLabel(self.body, text=sub, font=(FONT, 14), text_color=MUTED, anchor="w",
+                     justify="left", wraplength=370).pack(anchor="w", pady=(6, 18))
+
+    def _list(self, rows):
+        g = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14)
+        g.pack(fill="x")
+        for i, (icon, title, text) in enumerate(rows):
+            if i:
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(56, 0))
+            f = ctk.CTkFrame(g, fg_color="transparent")
+            f.pack(fill="x", padx=14, pady=10)
+            ctk.CTkLabel(f, text=icon, font=(FONT, 20), width=30).pack(side="left", padx=(0, 12))
+            t = ctk.CTkFrame(f, fg_color="transparent")
+            t.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(t, text=title, font=(FONT, 15), text_color=FG, anchor="w").pack(anchor="w")
+            ctk.CTkLabel(t, text=text, font=(FONT, 12), text_color=MUTED, anchor="w", justify="left",
+                         wraplength=290).pack(anchor="w")
+        return g
+
+    def show(self, n):
+        self.page = n
+        self._clear()
+        self.dots.configure(text="  ".join("●" if i == n else "○" for i in range(4)))
+        if n == 0:
+            self._title("Welcome to\nSpotify Voice", "Control Spotify with your voice. Setup takes about a minute.")
+            self._list([
+                ("🎧", "Spotify Premium", "Voice control needs a Premium account."),
+                ("💻", "The Spotify app open", "It controls the Spotify desktop app on this PC."),
+                ("🎙️", "A microphone", "Any headset or desk mic works."),
+            ])
+            self.btn.configure(text="Get started", state="normal")
+        elif n == 1:
+            self._title("Connect your Spotify", "Spotify needs a free key so the app can control "
+                                                "your account. It takes about two minutes.")
+            steps = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14)
+            steps.pack(fill="x")
+            def step(num, text, widget=None):
+                f = ctk.CTkFrame(steps, fg_color="transparent")
+                f.pack(fill="x", padx=14, pady=(10, 0))
+                ctk.CTkLabel(f, text=str(num), width=24, height=24, corner_radius=12, fg_color=GREEN,
+                             text_color="#ffffff", font=(FONT, 12, "bold")).pack(side="left", anchor="n")
+                ctk.CTkLabel(f, text=text, font=(FONT, 13), text_color=FG, anchor="w", justify="left",
+                             wraplength=300).pack(side="left", padx=10, fill="x")
+                if widget:
+                    widget(steps).pack(anchor="w", padx=48, pady=(4, 0))
+            small = dict(height=30, corner_radius=8, font=(FONT, 13), fg_color=CARD2, hover_color=LINE,
+                         text_color=BLUE)
+            step(1, "Open the Spotify developer site and log in with your Spotify account. "
+                    "Accept the terms if asked.",
+                 lambda p: ctk.CTkButton(p, text="Open developer.spotify.com ↗", width=230, **small,
+                                         command=lambda: webbrowser.open("https://developer.spotify.com/dashboard")))
+            step(2, "Click Create app. Name and description can be anything.")
+            step(3, "Under Redirect URI, paste this and click Add:",
+                 lambda p: ctk.CTkButton(p, text=f"Copy  {REDIRECT_URI}", width=300, **small,
+                                         command=self._copy_uri))
+            step(4, "Tick the terms box and click Save. Then copy the Client ID from the app's page "
+                    "and paste it here:")
+            self.cid = ctk.StringVar(value=self.app.cfg.get("SPOTIPY_CLIENT_ID", ""))
+            ctk.CTkEntry(steps, textvariable=self.cid, placeholder_text="Client ID", height=36,
+                         fg_color=CARD2, border_width=0, corner_radius=8, font=(FONT, 13), text_color=FG,
+                         placeholder_text_color=MUTED).pack(fill="x", padx=(48, 14), pady=(6, 14))
+            self.err = ctk.CTkLabel(self.body, text="", font=(FONT, 12), text_color=RED, anchor="w",
+                                    wraplength=370, justify="left")
+            self.err.pack(anchor="w", pady=(6, 0))
+            self.btn.configure(text="Continue", state="normal")
+        elif n == 2:
+            self._title("Sign in to Spotify", "A Spotify page will open in your browser. Log in with the same "
+                                          "account and click Agree, then come back here.")
+            self.status = ctk.CTkLabel(self.body, text="", font=(FONT, 15), text_color=MUTED,
+                                       anchor="w", justify="left", wraplength=370)
+            self.status.pack(anchor="w", pady=(6, 0))
+            if self.signed_in:
+                self._signed_in_ui()
+            else:
+                self.btn.configure(text="Sign in with Spotify", state="normal")
+        else:
+            self._title("Try it out", f'Wait until it says Listening, then say "{self.app.wake_name}, skip". '
+                                      "Change the wake word any time in Settings.")
+            card = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14)
+            card.pack(fill="x")
+            self.live = ctk.CTkLabel(card, text="Getting ready…", font=(FONT, 17, "bold"),
+                                     text_color=FG, anchor="w")
+            self.live.pack(anchor="w", padx=16, pady=(14, 2))
+            self.live_sub = ctk.CTkLabel(card, text="The first start can take a minute.", font=(FONT, 13),
+                                         text_color=MUTED, anchor="w", wraplength=340, justify="left")
+            self.live_sub.pack(anchor="w", padx=16, pady=(0, 14))
+            self.btn.configure(text="Done", state="normal")
+
+    def _signed_in_ui(self):
+        self.status.configure(text=f"✓  Signed in as {self.app.user or 'you'}", text_color=GREEN)
+        self.btn.configure(text="Continue", state="normal")
+
+    def _copy_uri(self):
+        self.win.clipboard_clear()
+        self.win.clipboard_append(REDIRECT_URI)
+
+    def next(self):
+        if self.page == 0:
+            self.show(1)
+        elif self.page == 1:
+            cid = self.cid.get().strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{32}", cid):
+                self.err.configure(text="That doesn't look like a Client ID. It's 32 letters and numbers, "
+                                        "shown on your app's page under Basic Information.")
+                return
+            self.app.cfg["SPOTIPY_CLIENT_ID"] = cid
+            self.app.cfg["SPOTIPY_CLIENT_SECRET"] = ""
+            write_env(self.app.cfg)
+            os.environ["SPOTIPY_CLIENT_ID"] = cid
+            os.environ["SPOTIPY_CLIENT_SECRET"] = ""
+            self.show(2)
+        elif self.page == 2:
+            if self.signed_in:
+                self.show(3)
+            else:
+                self.status.configure(text="Waiting for you to sign in in your browser…", text_color=MUTED)
+                self.btn.configure(text="Waiting…", state="disabled")
+                self.app.start()
+        else:
+            self.finish()
+
+    def finish(self):
+        self.app.onboard = None
+        self.win.destroy()
+        if not self.app.running and self.app._has_key():
+            self.app.start()
+
+    def on_line(self, msg):
+        if msg.startswith("Signed in to Spotify as"):
+            self.signed_in = True
+            self.app.user = msg.split(" as ", 1)[1]
+            if self.page == 2:
+                self._signed_in_ui()
+        if self.page == 3:
+            if msg.startswith("Ready"):
+                self.live.configure(text="Listening")
+                self.live_sub.configure(text=f'Say "{self.app.wake_name}, skip" now.')
+            elif msg.startswith("Wake word"):
+                self.live.configure(text="I heard you…")
+            elif msg.startswith("Heard:"):
+                self.live.configure(text="It works! 🎉")
+                self.live_sub.configure(text=f"You said: {msg[6:].strip()}")
+            elif msg.startswith("Warning: the mic is sending pure silence"):
+                self.live_sub.configure(text="Your mic is silent. Check Windows mic privacy settings, "
+                                             "or pick your mic in Settings.")
+
+    def on_exit(self, reason):
+        if self.page == 2 and not self.signed_in:
+            if reason == "notallowed":
+                self.status.configure(text="Spotify says this account can't use that key. Sign in with the "
+                                           "same account you made the key with, or go back and check the "
+                                           "Client ID.", text_color=RED)
+            else:
+                self.status.configure(text="Sign-in didn't finish. Try again.", text_color=AMBER)
+            self.btn.configure(text="Try again", state="normal")
+
+
+class SettingsWindow:
+    def __init__(self, app):
+        self.app = app
+        cfg = app.cfg
+        w = self.win = ctk.CTkToplevel(app.root, fg_color=BG)
+        w.title("Settings")
+        w.geometry("430x760")
+        w.after(200, w.lift)
+
+        ctk.CTkLabel(w, text="Settings", font=(FONT, 30, "bold"), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=24, pady=(26, 4))
+        body = ctk.CTkScrollableFrame(w, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=10)
+
+        drop = dict(fg_color=CARD2, button_color=CARD2, button_hover_color=LINE, text_color=FG,
+                    dropdown_fg_color=CARD2, dropdown_hover_color=LINE, corner_radius=8,
+                    font=(FONT, 13), dropdown_font=(FONT, 13), height=30)
+        slider = dict(progress_color=GREEN, button_color="#ffffff", button_hover_color="#ffffff",
+                      fg_color=GREY, height=18)
+        switch = dict(text="", progress_color=GREEN, fg_color=GREY, button_color="#ffffff",
+                      button_hover_color="#ffffff", switch_width=46, switch_height=26, width=50)
+
+        def group(header, footer=None):
+            ctk.CTkLabel(body, text=header, font=(FONT, 11), text_color=MUTED,
+                         anchor="w").pack(anchor="w", padx=30, pady=(18, 4))
+            g = ctk.CTkFrame(body, fg_color=CARD, corner_radius=14)
+            g.pack(fill="x", padx=14)
+            g._rows = 0
+            g._footer = footer
+            return g
+
+        def footer(g):
+            if g._footer:
+                ctk.CTkLabel(body, text=g._footer, font=(FONT, 12), text_color=MUTED, anchor="w",
+                             justify="left", wraplength=310).pack(anchor="w", padx=30, pady=(4, 0))
+
+        def row(g, title, make=None):
+            if g._rows:
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+            g._rows += 1
+            f = ctk.CTkFrame(g, fg_color="transparent")
+            f.pack(fill="x", padx=16, pady=9)
+            ctk.CTkLabel(f, text=title, font=(FONT, 15), text_color=FG, anchor="w").pack(side="left")
+            if make:
+                make(f).pack(side="right")
+            return f
+
+        def slider_row(g, left, right, var, lo, hi):
+            if g._rows:
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+            g._rows += 1
+            f = ctk.CTkFrame(g, fg_color="transparent")
+            f.pack(fill="x", padx=16, pady=10)
+            ctk.CTkLabel(f, text=left, font=(FONT, 12), text_color=MUTED).pack(side="left")
+            ctk.CTkLabel(f, text=right, font=(FONT, 12), text_color=MUTED).pack(side="right")
+            ctk.CTkSlider(f, from_=lo, to=hi, variable=var, **slider).pack(side="left", fill="x",
+                                                                            expand=True, padx=10)
+
+        # wake word
+        g = group("WAKE WORD", "Use Hey Jarvis, or type your own (like \"hey buddy\"). Hey Jarvis is "
+                               "the most reliable. Lower sensitivity if it goes off by accident; "
+                               "raise it if it misses you.")
+        current = cfg.get("WAKE_WORD", "hey_jarvis")
+        self.wake = ctk.StringVar(value=next((k for k, v in WAKE_WORDS.items() if v == current),
+                                             current.replace("_", " ").title()))
+        combo = dict(fg_color=CARD2, border_width=0, button_color=CARD2, button_hover_color=LINE,
+                     dropdown_fg_color=CARD2, dropdown_hover_color=LINE, corner_radius=8,
+                     font=(FONT, 13), dropdown_font=(FONT, 13), height=30, text_color=FG)
+        row(g, "Wake word", lambda f: ctk.CTkComboBox(f, variable=self.wake, values=list(WAKE_WORDS),
+                                                       width=170, **combo))
+        self.sens = ctk.DoubleVar(value=1.0 - float(cfg.get("WAKE_THRESHOLD", "0.5")))
+        slider_row(g, "Less", "More", self.sens, 0.2, 0.7)
+        footer(g)
+
+        # microphone
+        g = group("MICROPHONE")
+        self.mics = self._mic_list()
+        names = ["Automatic"] + [n for _, n in self.mics]
+        cur = cfg.get("MIC_INDEX", "")
+        self.mic = ctk.StringVar(value=next((n for i, n in self.mics if str(i) == cur), "Automatic"))
+        row(g, "Input", lambda f: ctk.CTkOptionMenu(f, variable=self.mic, values=names, width=220,
+                                                     dynamic_resizing=False, **drop))
+
+        # sounds
+        g = group("SOUNDS")
+        self.chime = ctk.BooleanVar(value=cfg.get("CHIME", "true") == "true")
+        row(g, "Wake chime", lambda f: ctk.CTkSwitch(f, variable=self.chime, **switch))
+        self.chime_vol = ctk.DoubleVar(value=float(cfg.get("CHIME_VOLUME", "0.12")))
+        slider_row(g, "🔈", "🔊", self.chime_vol, 0.02, 0.5)
+        self.speak = ctk.BooleanVar(value=cfg.get("SPEAK_REPLIES", "false") == "true")
+        row(g, "Talk back", lambda f: ctk.CTkSwitch(f, variable=self.speak, **switch))
+        voices = {
+            "Jarvis (Daniel + Fable)": ("jarvis", "bm_daniel:0.65,bm_fable:0.35", "0.95", "true"),
+            "Daniel (smooth)": ("jarvis", "bm_daniel", "0.93", "true"),
+            "Daniel + George": ("jarvis", "bm_daniel:0.6,bm_george:0.4", "0.95", "true"),
+            "Daniel + Lewis": ("jarvis", "bm_daniel:0.6,bm_lewis:0.4", "0.95", "true"),
+            "Daniel": ("jarvis", "bm_daniel", "1.0", "false"),
+            "George": ("jarvis", "bm_george", "1.0", "false"),
+            "Lewis": ("jarvis", "bm_lewis", "1.0", "false"),
+            "Fable": ("jarvis", "bm_fable", "1.0", "false"),
+            "Windows voice": ("windows", "", "1.0", "false"),
+        }
+        self.voices = voices
+        cur = (cfg.get("VOICE", "jarvis"), cfg.get("JARVIS_VOICE", "bm_daniel:0.65,bm_fable:0.35"),
+               cfg.get("JARVIS_SPEED", "0.95"), cfg.get("JARVIS_POLISH", "true"))
+        self.voice = ctk.StringVar(value=next((k for k, v in voices.items()
+                                               if v == cur or (v[0] == "windows" == cur[0])), "Jarvis (Daniel + Fable)"))
+        row(g, "Voice", lambda f: ctk.CTkOptionMenu(f, variable=self.voice, values=list(voices),
+                                                     width=200, dynamic_resizing=False, **drop))
+        self.sir = ctk.BooleanVar(value=cfg.get("SAY_SIR", "true") == "true")
+        row(g, "Call me \"sir\"", lambda f: ctk.CTkSwitch(f, variable=self.sir, **switch))
+
+        # spotify
+        g = group("SPOTIFY")
+        row(g, "Account", lambda f: ctk.CTkLabel(f, text=app.user or "Not signed in",
+                                                  font=(FONT, 15), text_color=MUTED))
+        entry = dict(fg_color=CARD2, border_width=0, corner_radius=8, height=34, font=(FONT, 13),
+                     text_color=FG, placeholder_text_color=MUTED)
+        kf = ctk.CTkFrame(g, fg_color="transparent")
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+        kf.pack(fill="x")
+        ctk.CTkLabel(kf, text="Client ID", font=(FONT, 15), text_color=FG, anchor="w").pack(anchor="w", padx=16, pady=(9, 4))
+        self.cid = ctk.StringVar(value=cfg.get("SPOTIPY_CLIENT_ID", ""))
+        ctk.CTkEntry(kf, textvariable=self.cid, placeholder_text="From developer.spotify.com",
+                     **entry).pack(fill="x", padx=16)
+        link = ctk.CTkLabel(kf, text="Open developer dashboard", font=(FONT, 13),
+                            text_color=BLUE, cursor="hand2", anchor="w")
+        link.pack(anchor="w", padx=16, pady=(8, 0))
+        link.bind("<Button-1>", lambda e: webbrowser.open("https://developer.spotify.com/dashboard"))
+        ctk.CTkLabel(kf, text=f"Redirect URI: {REDIRECT_URI}", font=(FONT, 12),
+                     text_color=MUTED, anchor="w").pack(anchor="w", padx=16, pady=(0, 10))
+        g._rows += 1
+        so = row(g, "")
+        b2 = ctk.CTkLabel(so, text="Sign Out", font=(FONT, 15), text_color=RED, cursor="hand2")
+        b2.pack(side="left")
+        b2.bind("<Button-1>", lambda e: self._sign_out())
+
+        # custom commands
+        g = group("COMMANDS")
+        cr = row(g, "Custom commands")
+        arrow = ctk.CTkLabel(cr, text=f"{len(read_custom())}  ›", font=(FONT, 15), text_color=MUTED,
+                             cursor="hand2")
+        arrow.pack(side="right")
+        for wdg in (cr, arrow) + tuple(cr.winfo_children()):
+            wdg.bind("<Button-1>", lambda e: CustomCommandsWindow(app))
+
+        # startup
+        g = group("GENERAL", f"Opens minimized when your PC starts.  ·  Version {APP_VERSION}")
+        self.startup = ctk.BooleanVar(value=startup_enabled())
+        row(g, "Start with Windows", lambda f: ctk.CTkSwitch(f, variable=self.startup, **switch))
+        footer(g)
+        ctk.CTkFrame(body, fg_color="transparent", height=12).pack()
+
+        bar = ctk.CTkFrame(w, fg_color="transparent")
+        bar.pack(fill="x", padx=24, pady=16)
+        ctk.CTkButton(bar, text="Save", height=50, corner_radius=14, fg_color=GREEN,
+                      hover_color=GREEN_DK, text_color="#ffffff", font=(FONT, 16, "bold"),
+                      command=self.save).pack(side="left", expand=True, fill="x", padx=(0, 5))
+        ctk.CTkButton(bar, text="Cancel", height=50, corner_radius=14, fg_color=CARD, hover_color=CARD2,
+                      text_color=BLUE, font=(FONT, 16), command=w.destroy).pack(side="left", expand=True,
+                                                                               fill="x", padx=(5, 0))
+
+    def _mic_list(self):
+        try:
+            import sounddevice as sd
+            apis = [h["name"] for h in sd.query_hostapis()]
+            out, seen = [], set()
+            for i, d in enumerate(sd.query_devices()):
+                if d["max_input_channels"] < 1 or apis[d["hostapi"]] != "MME":
+                    continue
+                name = d["name"]
+                if any(x in name.lower() for x in ("sound mapper", "stereo mix", "primary sound")):
+                    continue
+                if name in seen:
+                    continue
+                seen.add(name)
+                out.append((i, name))
+            return out
+        except Exception:
+            return []
+
+    def _sign_out(self):
+        try:
+            os.remove(os.path.join(DATA_DIR, ".spotify_cache"))
+        except FileNotFoundError:
+            pass
+        messagebox.showinfo(APP_NAME, "Signed out. Restart the app to sign in again.", parent=self.win)
+
+    def save(self):
+        cfg = self.app.cfg
+        typed = self.wake.get().strip()
+        if typed in WAKE_WORDS:
+            cfg["WAKE_WORD"] = WAKE_WORDS[typed]
+        else:
+            custom = re.sub(r"[^a-z' ]", "", typed.lower()).strip()
+            custom = re.sub(r"\s+", " ", custom)
+            cfg["WAKE_WORD"] = custom or "hey_jarvis"
+        cfg["WAKE_THRESHOLD"] = f"{1.0 - self.sens.get():.2f}"
+        mic_name = self.mic.get()
+        cfg["MIC_INDEX"] = next((str(i) for i, n in self.mics if n == mic_name), "")
+        cfg["CHIME"] = "true" if self.chime.get() else "false"
+        cfg["CHIME_VOLUME"] = f"{self.chime_vol.get():.2f}"
+        cfg["SPEAK_REPLIES"] = "true" if self.speak.get() else "false"
+        kind, name, speed, polish = self.voices.get(self.voice.get(), self.voices["Jarvis (Daniel + Fable)"])
+        cfg["VOICE"] = kind
+        if name:
+            cfg["JARVIS_VOICE"], cfg["JARVIS_SPEED"], cfg["JARVIS_POLISH"] = name, speed, polish
+        cfg["SAY_SIR"] = "true" if self.sir.get() else "false"
+        old_id = cfg.get("SPOTIPY_CLIENT_ID")
+        cfg["SPOTIPY_CLIENT_ID"] = self.cid.get().strip()
+        cfg["SPOTIPY_CLIENT_SECRET"] = ""
+        if cfg["SPOTIPY_CLIENT_ID"] != old_id:
+            try:
+                os.remove(os.path.join(DATA_DIR, ".spotify_cache"))
+            except FileNotFoundError:
+                pass
+        write_env(cfg)
+        set_startup(self.startup.get())
+        self.app.restart_app()
+
+
+def main():
+    root = ctk.CTk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

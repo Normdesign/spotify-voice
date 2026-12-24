@@ -1,0 +1,1595 @@
+"""
+Spotify Voice — wake-word voice control for Spotify.
+
+Listens offline for the wake word ("Claude" by default), then hears your
+command, transcribes it locally with Whisper, and controls Spotify through
+the official Web API. Audio never leaves your PC; only the Spotify commands do.
+
+Run:  python spotify_voice.py
+      python spotify_voice.py --list-mics
+"""
+
+import os
+import re
+import sys
+import time
+import queue
+import random
+import difflib
+import threading
+
+import numpy as np
+import sounddevice as sd
+from dotenv import load_dotenv
+
+# Where settings, the Spotify login and hand-downloaded models live.
+# The app sets SV_DATA_DIR (AppData); the run.bat version uses this folder.
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.getenv("SV_DATA_DIR") or HERE
+os.makedirs(DATA_DIR, exist_ok=True)
+_env = os.path.join(DATA_DIR, ".env")
+load_dotenv(_env if os.path.exists(_env) else None, override=True)
+
+STOP = threading.Event()        # set by the app's Stop button
+
+
+class Stopped(Exception):
+    pass
+
+# ---------------------------------------------------------------- settings
+WAKE_WORD = os.getenv("WAKE_WORD", "claude").strip().lower()
+WAKE_THRESHOLD = float(os.getenv("WAKE_THRESHOLD", "0.5"))
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base.en")
+SPOTIFY_DEVICE_NAME = os.getenv("SPOTIFY_DEVICE_NAME", "").strip().lower()
+MIC_INDEX = os.getenv("MIC_INDEX", "").strip()
+DUCK_VOLUME = int(os.getenv("DUCK_VOLUME", "20"))
+VOLUME_STEP = int(os.getenv("VOLUME_STEP", "15"))
+SPEAK_REPLIES = os.getenv("SPEAK_REPLIES", "true").lower() == "true"
+CHIME = os.getenv("CHIME", "true").lower() == "true"
+LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "").strip()
+
+SAMPLE_RATE = 16000
+CHUNK = 1280                 # 80 ms frames, what openWakeWord expects
+MAX_COMMAND_SECONDS = 9
+NO_SPEECH_TIMEOUT = 4.0      # give up if you say nothing after the wake word
+END_SILENCE = 1.3            # stop recording after this much quiet
+
+SCOPES = " ".join([
+    "user-modify-playback-state",
+    "user-read-playback-state",
+    "user-read-currently-playing",
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "user-library-read",
+    "user-library-modify",
+    "user-read-recently-played",
+    "user-top-read",
+    "playlist-modify-private",
+    "playlist-modify-public",
+])
+
+
+def log(msg):
+    print(time.strftime("[%H:%M:%S] ") + msg, flush=True)
+
+
+# ---------------------------------------------------------------- feedback
+VOICE = os.getenv("VOICE", "jarvis").strip().lower()      # "jarvis" or "windows"
+SAY_SIR = os.getenv("SAY_SIR", "true").lower() == "true"
+# a voice name, or a blend like "bm_daniel:0.6,bm_george:0.4"
+JARVIS_VOICE = os.getenv("JARVIS_VOICE", "bm_daniel:0.65,bm_fable:0.35")
+JARVIS_SPEED = float(os.getenv("JARVIS_SPEED", "0.95"))
+JARVIS_POLISH = os.getenv("JARVIS_POLISH", "true").lower() == "true"
+KOKORO_MODEL = "kokoro-v1.0.onnx"                         # full-quality model
+KOKORO_VOICES = "voices-v1.0.bin"
+_tts_lock = threading.Lock()
+try:
+    import pyttsx3
+except Exception:
+    pyttsx3 = None
+
+_kokoro = None
+_kokoro_failed = False
+
+
+def _kokoro_dir():
+    for folder in (os.path.join(HERE, "models", "kokoro"), os.path.join(DATA_DIR, "models", "kokoro")):
+        if os.path.isfile(os.path.join(folder, KOKORO_MODEL)) and os.path.isfile(os.path.join(folder, KOKORO_VOICES)):
+            return folder
+    return None
+
+
+def _download_kokoro():
+    """Fetch the voice once (about 350 MB) if it isn't bundled with the app."""
+    import requests
+    folder = os.path.join(DATA_DIR, "models", "kokoro")
+    os.makedirs(folder, exist_ok=True)
+    base = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/"
+    for fn in (KOKORO_VOICES, KOKORO_MODEL):
+        dest = os.path.join(folder, fn)
+        if os.path.isfile(dest):
+            continue
+        with requests.get(base + fn, stream=True, timeout=60) as r:
+            r.raise_for_status()
+            with open(dest + ".part", "wb") as f:
+                for chunk in r.iter_content(1 << 20):
+                    f.write(chunk)
+        os.replace(dest + ".part", dest)
+    return folder
+
+
+def _load_kokoro():
+    global _kokoro, _kokoro_failed
+    if _kokoro or _kokoro_failed:
+        return _kokoro
+    try:
+        from kokoro_onnx import Kokoro
+        folder = _kokoro_dir()
+        if not folder:
+            log("Downloading the Jarvis voice (one time, about 350 MB)…")
+            folder = _download_kokoro()
+        _kokoro = Kokoro(os.path.join(folder, KOKORO_MODEL), os.path.join(folder, KOKORO_VOICES))
+    except Exception as e:
+        _kokoro_failed = True
+        log(f"Jarvis voice unavailable ({e.__class__.__name__}: {e}), using the Windows voice")
+    return _kokoro
+
+
+def warm_up_voice():
+    """Load the voice in the background at startup so the first reply isn't slow."""
+    if SPEAK_REPLIES and VOICE == "jarvis":
+        threading.Thread(target=_load_kokoro, daemon=True).start()
+
+
+def _voice_style(k):
+    """Turn JARVIS_VOICE into something Kokoro can use (supports blends)."""
+    if ":" not in JARVIS_VOICE and "," not in JARVIS_VOICE:
+        return JARVIS_VOICE
+    style, total = None, 0.0
+    for part in JARVIS_VOICE.split(","):
+        name, _, w = part.strip().partition(":")
+        w = float(w or 1)
+        v = k.get_voice_style(name.strip()) * w
+        style = v if style is None else style + v
+        total += w
+    return style / (total or 1)
+
+
+def _polish(a, sr):
+    """Smooth the voice: a little warmth, softer highs, even level, soft room."""
+    a = np.asarray(a, dtype=np.float64)
+    n = len(a)
+    X = np.fft.rfft(a)
+    f = np.fft.rfftfreq(n, 1 / sr)
+    gain = (1 + 0.25 * np.exp(-((f - 220) / 140) ** 2)) \
+        * np.where(f > 5500, 10 ** (-4.5 / 20), 1.0) \
+        * (1 - 0.35 * np.exp(-((f - 3200) / 700) ** 2))
+    a = np.fft.irfft(X * gain, n)
+    env = np.convolve(np.abs(a), np.ones(240) / 240, mode="same")
+    thr = 0.12
+    a = a * np.where(env > thr, (thr + (env - thr) * 0.5) / np.maximum(env, 1e-9), 1.0)
+    rng = np.random.default_rng(1)
+    L = int(sr * 0.25)
+    ir = rng.standard_normal(L) * np.exp(-np.arange(L) / (sr * 0.05))
+    ir /= np.abs(ir).sum()
+    a = a * 0.9 + np.convolve(a, ir)[:n] * 0.35
+    return a.astype(np.float32)
+
+
+def _jarvis_say(text):
+    k = _load_kokoro()
+    if not k:
+        return False
+    audio, rate = k.create(text, voice=_voice_style(k), speed=JARVIS_SPEED, lang="en-gb")
+    audio = np.asarray(audio, dtype=np.float32)
+    if not len(audio):
+        return False
+    if JARVIS_POLISH:
+        audio = _polish(audio, rate)
+    peak = float(np.abs(audio).max()) or 1.0
+    sd.play(audio / peak * 0.85, rate)
+    sd.wait()
+    return True
+
+
+def _windows_say(text):
+    if not pyttsx3:
+        return
+    engine = pyttsx3.init()
+    engine.setProperty("rate", 180)
+    if VOICE == "jarvis":                                # prefer a British voice if installed
+        for v in engine.getProperty("voices"):
+            vid = (v.id + " " + (v.name or "")).lower()
+            if "en-gb" in vid or "george" in vid or "ryan" in vid or "en_gb" in vid:
+                engine.setProperty("voice", v.id)
+                break
+    engine.say(text)
+    engine.runAndWait()
+
+
+def _style(text):
+    """Butler-style phrasing for the Jarvis voice."""
+    if VOICE != "jarvis":
+        return text
+    t = text.strip()
+    if SAY_SIR and not t.endswith("?") and "sir" not in t.lower():
+        t = t.rstrip(".!") + ", sir."
+    return t
+
+
+ACKS = {
+    "pause": ["Pausing.", "Paused.", "Holding the music."],
+    "play": ["Resuming.", "Right away.", "Back on."],
+    "next": ["Skipping.", "Next track.", "Moving on."],
+    "previous": ["Going back.", "Previous track."],
+    "restart": ["From the top.", "Starting it over."],
+}
+
+
+def ack(action):
+    """Short spoken confirmation for commands that otherwise stay silent."""
+    if SPEAK_REPLIES and action in ACKS:
+        speak(random.choice(ACKS[action]), quiet_log=True)
+
+
+def speak(text, quiet_log=False, force=False):
+    text = _style(text)
+    if not quiet_log:
+        log("» " + text)
+    if not (SPEAK_REPLIES or force):
+        return
+    with _tts_lock:
+        try:
+            if VOICE == "jarvis" and _jarvis_say(text):
+                return
+            _windows_say(text)
+        except Exception:
+            pass
+
+
+CHIME_VOLUME = float(os.getenv("CHIME_VOLUME", "0.12"))
+
+
+def _make_chime(rate=44100):
+    """A soft 'bubble' pop: a quick upward pitch glide with a fast fade."""
+    t = np.arange(int(rate * 0.16)) / rate
+    freq = 500 + 700 * (1 - np.exp(-t * 30))
+    wave = np.sin(2 * np.pi * np.cumsum(freq) / rate)
+    out = wave * np.minimum(1, t / 0.004) * np.exp(-t * 28)
+    out /= np.abs(out).max()
+    return (out * CHIME_VOLUME).astype(np.float32), rate
+
+
+_CHIME = None
+
+
+def chime():
+    global _CHIME
+    if not CHIME or CHIME_VOLUME <= 0:
+        return
+    try:
+        if _CHIME is None:
+            _CHIME = _make_chime()
+        sd.play(*_CHIME)          # non-blocking
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- spotify
+class SpotifyControl:
+    def __init__(self):
+        import spotipy
+        from spotipy.oauth2 import SpotifyOAuth, SpotifyPKCE
+        self.spotipy = spotipy
+        common = dict(
+            client_id=os.getenv("SPOTIPY_CLIENT_ID"),
+            scope=SCOPES,
+            redirect_uri=os.getenv("SPOTIPY_REDIRECT_URI", "http://127.0.0.1:8888/callback"),
+            cache_path=os.path.join(DATA_DIR, ".spotify_cache"),
+            open_browser=True,
+        )
+        secret = os.getenv("SPOTIPY_CLIENT_SECRET", "").strip()
+        if secret and not secret.startswith("paste_"):
+            auth = SpotifyOAuth(client_secret=secret, **common)
+        else:
+            auth = SpotifyPKCE(**common)          # sign-in only, no secret needed
+        self.sp = spotipy.Spotify(auth_manager=auth)
+        self._device = None
+        self._device_time = 0
+        self._playlists = None
+        self._playlists_time = 0
+        me = self.sp.current_user()
+        self.user_id = me["id"]
+        log(f"Signed in to Spotify as {me.get('display_name') or me['id']}")
+
+    # --- devices
+    def device_id(self, force=False):
+        if not force and self._device and time.time() - self._device_time < 60:
+            return self._device
+        devices = self.sp.devices().get("devices", [])
+        if not devices:
+            self._device = None
+            return None
+        pick = next((d for d in devices if d["is_active"]), None)
+        if SPOTIFY_DEVICE_NAME:
+            pick = next((d for d in devices if SPOTIFY_DEVICE_NAME in d["name"].lower()), pick)
+        if not pick:
+            pick = next((d for d in devices if d["type"] == "Computer"), devices[0])
+        self._device, self._device_time = pick["id"], time.time()
+        return self._device
+
+    def call(self, fn, *args, **kwargs):
+        """Run a playback call, retrying once on 'no active device'."""
+        try:
+            return fn(*args, device_id=self.device_id(), **kwargs)
+        except self.spotipy.SpotifyException as e:
+            if e.http_status == 404:
+                dev = self.device_id(force=True)
+                if not dev:
+                    speak("I can't find Spotify. Open the Spotify app first.")
+                    return None
+                return fn(*args, device_id=dev, **kwargs)
+            raise
+
+    def playback(self):
+        try:
+            return self.sp.current_playback()
+        except Exception:
+            return None
+
+    # --- volume
+    def volume(self):
+        pb = self.playback()
+        if pb and pb.get("device"):
+            return pb["device"].get("volume_percent")
+        return None
+
+    def set_volume(self, v):
+        v = max(0, min(100, int(v)))
+        self.call(self.sp.volume, v)
+        return v
+
+    # --- lookup
+    def my_playlists(self):
+        if self._playlists is not None and time.time() - self._playlists_time < 600:
+            return self._playlists
+        items, results = [], self.sp.current_user_playlists(limit=50)
+        while results:
+            items += [p for p in results["items"] if p]
+            results = self.sp.next(results) if results.get("next") else None
+        self._playlists, self._playlists_time = items, time.time()
+        return items
+
+    def find_my_playlist(self, name, cutoff=0.6):
+        playlists = self.my_playlists()
+        names = [p["name"].lower() for p in playlists]
+        name = name.lower()
+        for p, n in zip(playlists, names):          # substring match first
+            if name and (name == n or name in n):
+                return p
+        best = difflib.get_close_matches(name, names, n=1, cutoff=cutoff)
+        return playlists[names.index(best[0])] if best else None
+
+    def search_one(self, q, kind):
+        res = self.sp.search(q=q, type=kind, limit=1)
+        items = res[kind + "s"]["items"]
+        return items[0] if items else None
+
+
+# ---------------------------------------------------------------- commands
+NUMBER_WORDS = {
+    "zero": 0, "ten": 10, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90, "hundred": 100,
+    "one hundred": 100, "max": 100, "full": 100, "half": 50,
+}
+
+
+def clean(text):
+    text = text.lower().strip()
+    text = re.sub(r"[^\w\s%']", " ", text)
+    text = re.sub(r"^(hey |ok |okay )?(claude|clyde|claud|jarvis)\b", "", text).strip()  # in case it leaks in
+    text = re.sub(r"^(please|can you|could you|uh|um)\s+", "", text.strip())
+    text = re.sub(r"\blike songs\b", "liked songs", text)      # "play like songs" -> Liked Songs
+    return re.sub(r"\s+", " ", text).strip()
+
+
+
+# ---------------------------------------------------------------- synonyms
+# Commands are matched after dropping filler words ("the", "song", "please"...),
+# so "skip this song please" and "skip" are the same thing.
+FILLER = {
+    "please", "the", "this", "that", "song", "songs", "track", "tracks", "tune", "music",
+    "it", "for", "me", "now", "right", "just", "a", "bit", "little", "can", "you", "could",
+    "would", "go", "ahead", "and", "yo", "hey", "okay", "ok", "uh", "um", "like", "one",
+    "real", "quick", "thanks", "thank", "spotify", "some", "my", "already",
+}
+
+SYNONYMS = {
+    "pause": [
+        "pause", "stop", "hold", "hold on", "hold up", "wait", "freeze", "halt", "quiet",
+        "shut up", "be quiet", "silence", "pause playing", "stop playing", "stop playback",
+        "pause playback", "kill", "cut", "cut off", "turn off", "shut off", "enough",
+        "stop there", "pause there", "hang on", "give me a sec", "give me a second",
+        "chill", "break", "take a break",
+    ],
+    "play": [
+        "play", "resume", "unpause", "continue", "keep going", "start", "carry on",
+        "continue playing", "keep playing", "resume playing", "start playing", "start again",
+        "start back up", "play again", "back on", "turn back on", "turn on", "put back on",
+        "bring back", "let's go", "lets go", "go on", "on", "unfreeze", "proceed",
+        "keep rolling", "roll", "hit play", "press play", "resume playback", "start playback",
+        "continue playback", "un pause", "play on", "music on",
+    ],
+    "next": [
+        "skip", "next", "skip to next", "go to next", "play next", "next up", "skip ahead",
+        "skip over", "pass", "nah", "nope", "change", "change up", "switch", "switch up",
+        "different", "something else", "another", "new", "move on", "forward", "skip forward",
+        "i don't like", "don't like", "hate", "boring", "not feeling", "not vibing", "get rid of",
+        "bring next", "next please", "skip skip", "skip next",
+    ],
+    "previous": [
+        "previous", "back", "go back", "last", "play last", "go to last", "previous one",
+        "back one", "rewind", "before", "one before", "play previous", "skip back",
+        "go back one", "bring back last", "last one", "earlier", "play before",
+    ],
+    "restart": [
+        "restart", "start over", "from top", "from beginning", "replay", "play again from start",
+        "run back", "run it back", "again", "one more time", "redo", "take from top",
+        "back to beginning", "back to start", "from start",
+    ],
+    "vol_up": [
+        "louder", "volume up", "turn up", "up", "raise volume", "increase volume", "volume higher",
+        "higher", "crank", "crank up", "pump up", "pump", "boost", "boost volume", "bump up",
+        "bump", "more volume", "more", "make louder", "can't hear", "cant hear", "i can't hear",
+        "too quiet", "too soft", "too low", "blast", "blast up", "raise", "loud", "turn volume up",
+        "up volume", "volume", "bring up",
+    ],
+    "vol_up_big": [
+        "way louder", "much louder", "lot louder", "a lot louder", "crank all way", "max out",
+        "blast all way", "turn way up", "really loud", "super loud",
+    ],
+    "vol_down": [
+        "quieter", "softer", "volume down", "turn down", "down", "lower", "lower volume",
+        "decrease volume", "reduce volume", "less volume", "less", "make quieter", "make softer",
+        "too loud", "bring down", "tone down", "calm down", "drop volume", "drop", "lower down",
+        "turn volume down", "down volume", "not so loud", "keep down",
+    ],
+    "vol_down_big": [
+        "way quieter", "much quieter", "lot quieter", "way softer", "much softer", "way down",
+        "turn way down", "really quiet", "barely",
+    ],
+    "mute": ["mute", "muted", "mute volume", "volume zero", "no sound", "zero volume"],
+    "unmute": ["unmute", "un mute", "sound back", "sound on", "volume back"],
+}
+
+def normalize(text):
+    words = [w for w in text.replace("'s ", " ").split() if w not in FILLER]
+    return " ".join(words)
+
+# Fallback for short mixed phrases like "nah next" or "stop it right there":
+# one clear keyword is enough.
+KEYWORDS = [
+    ("vol_up_big", {"way louder", "much louder"}), ("vol_down_big", {"way quieter", "much quieter"}),
+    ("vol_up", {"louder", "volume up", "turn up"}), ("vol_down", {"quieter", "softer", "volume down", "turn down"}),
+    ("unmute", {"unmute"}), ("mute", {"mute"}),
+    ("next", {"skip", "next"}), ("previous", {"previous", "rewind", "go back"}),
+    ("pause", {"pause", "stop"}), ("play", {"resume", "unpause", "continue", "keep playing"}),
+]
+
+def match_action(text):
+    n = normalize(text)
+    for action, phrases in SYNONYMS.items():
+        if n and n in {normalize(p) for p in phrases}:
+            return action
+    words = text.split()
+    if len(words) <= 6 and not text.startswith(("play ", "put on ", "queue ")):
+        padded = f" {text} "
+        for action, keys in KEYWORDS:
+            if any(f" {k} " in padded for k in keys):
+                return action
+    return None
+
+
+_ONES = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+         "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+         "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19}
+_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
+         "eighty": 80, "ninety": 90}
+_NUM = (r"(\d{1,3}|(?:" + "|".join(_TENS) + r")(?:[ -](?:" + "|".join(k for k in _ONES if _ONES[k] < 10) +
+        r"))?|" + "|".join(sorted(_ONES, key=len, reverse=True)) + r"|a hundred|one hundred|hundred|half|max|full)")
+
+
+def _to_int(t):
+    t = t.strip()
+    if t.isdigit():
+        return int(t)
+    if t in ("half",):
+        return 50
+    if t in ("max", "full", "hundred", "a hundred", "one hundred"):
+        return 100
+    parts = re.split(r"[ -]", t)
+    total = 0
+    for w in parts:
+        total += _TENS.get(w, 0) + _ONES.get(w, 0)
+    return total
+
+
+def parse_volume_command(c):
+    """'volume 40', 'set volume to 40 percent', '40% volume', 'half volume'      -> ('set', 40)
+       'turn it up 10 percent', 'volume up by 20', 'raise the volume 15%'          -> ('up', n)
+       'turn it down 10%', 'lower the volume by twenty percent', 'quieter by 5'    -> ('down', n)"""
+    if c.startswith(("play ", "queue ", "put on ", "throw on ")):
+        return None                    # song names like "turn down for what" or "50 cent"
+    pct = r"(?: ?%| percent| per cent)?"
+    up = r"(?:up|louder|raise|increase|boost|bump|crank|higher)"
+    down = r"(?:down|quieter|softer|lower|decrease|reduce|drop|lower)"
+    m = re.search(up + r"\b.*?\b(?:by )?" + _NUM + pct + r"\b", c)
+    if m and not re.search(r"\bto " + _NUM, c):
+        return ("up", _to_int(m.group(1)))
+    m = re.search(down + r"\b.*?\b(?:by )?" + _NUM + pct + r"\b", c)
+    if m and not re.search(r"\bto " + _NUM, c):
+        return ("down", _to_int(m.group(1)))
+    m = (re.search(r"volume (?:to |at |is )?" + _NUM + pct, c)
+         or re.search(r"\b(?:set|put|turn|change|make)\b.*?\bto " + _NUM + pct, c)
+         or re.search(_NUM + r"(?: ?%| percent| per cent) ?(?:volume)?$", c)
+         or re.search(_NUM + r" volume$", c))
+    if m:
+        return ("set", _to_int(m.group(1)))
+    return None
+
+
+# ---------------------------------------------------------------- custom commands
+CUSTOM_PATH = os.path.join(DATA_DIR, "custom_commands.json")
+CUSTOM_TYPES = ("play", "command", "website", "app", "say", "claude")
+
+
+def load_custom():
+    """[{"phrase": "gym time", "type": "play", "value": "my gym playlist on shuffle"}, ...]"""
+    import json
+    try:
+        with open(CUSTOM_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return [d for d in data if isinstance(d, dict) and d.get("phrase") and d.get("type") in CUSTOM_TYPES]
+    except Exception:
+        return []
+
+
+def _match_custom(c):
+    """Returns (item, rest): rest is whatever was said after the phrase."""
+    best, best_score, best_rest = None, 0.0, ""
+    for item in load_custom():
+        p = clean(item["phrase"])
+        if not p:
+            continue
+        if c == p:
+            return item, ""
+        score = difflib.SequenceMatcher(None, c, p).ratio()
+        rest = ""
+        if c.startswith(p + " "):
+            score, rest = max(score, 0.9), c[len(p):].strip()
+        elif c.endswith(" " + p):
+            score = max(score, 0.9)
+        if score > best_score:
+            best, best_score, best_rest = item, score, rest
+    return (best, best_rest) if best_score >= 0.85 else (None, "")
+
+
+# ---- Windows helpers for the "claude" action (open the Claude app, new chat, type)
+def _win_keys(*combo):
+    import ctypes
+    VK = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "enter": 0x0D, "n": 0x4E, "o": 0x4F}
+    codes = [VK[k] for k in combo]
+    u = ctypes.windll.user32
+    for c in codes:
+        u.keybd_event(c, 0, 0, 0)
+    for c in reversed(codes):
+        u.keybd_event(c, 0, 2, 0)
+
+
+def _win_type(text):
+    """Type text into the focused window (works with any characters)."""
+    import ctypes
+    from ctypes import wintypes
+    PUL = ctypes.POINTER(ctypes.c_ulong)
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", PUL)]
+
+    class INPUT(ctypes.Structure):
+        class _I(ctypes.Union):
+            _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+        _anonymous_ = ("i",)
+        _fields_ = [("type", wintypes.DWORD), ("i", _I)]
+
+    for ch in text:
+        for flags in (0x0004, 0x0004 | 0x0002):            # KEYEVENTF_UNICODE, + KEYUP
+            inp = INPUT(type=1)
+            inp.ki = KEYBDINPUT(0, ord(ch), flags, 0, None)
+            ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
+        time.sleep(0.004)
+
+
+def _focus_window(title_part, timeout=12):
+    """Bring the first visible window whose title contains title_part to the front."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _):
+        if u.IsWindowVisible(hwnd):
+            n = u.GetWindowTextLengthW(hwnd)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(hwnd, buf, n + 1)
+                if title_part.lower() in buf.value.lower() and "spotify voice" not in buf.value.lower():
+                    found.append(hwnd)
+        return True
+
+    end = time.time() + timeout
+    while time.time() < end:
+        found.clear()
+        u.EnumWindows(cb, 0)
+        if found:
+            h = found[0]
+            u.ShowWindow(h, 9)                              # restore if minimized
+            u.keybd_event(0x12, 0, 0, 0)                     # Alt tap lets us take focus
+            u.SetForegroundWindow(h)
+            u.keybd_event(0x12, 0, 2, 0)
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def _open_claude_app():
+    import glob
+    roots = [os.path.join(os.getenv("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs"),
+             os.path.join(os.getenv("PROGRAMDATA", ""), r"Microsoft\Windows\Start Menu\Programs")]
+    for r in roots:
+        for lnk in glob.glob(os.path.join(r, "**", "Claude*.lnk"), recursive=True):
+            os.startfile(lnk)
+            return True
+    for exe in (os.path.join(os.getenv("LOCALAPPDATA", ""), r"AnthropicClaude\claude.exe"),
+                os.path.join(os.getenv("LOCALAPPDATA", ""), r"Programs\Claude\Claude.exe")):
+        if os.path.isfile(exe):
+            os.startfile(exe)
+            return True
+    os.startfile("claude://")                               # fall back to the app's link handler
+    return True
+
+
+def claude_new_chat(message=""):
+    """Open the Claude desktop app, start a new chat, and optionally send a message."""
+    _open_claude_app()
+    if not _focus_window("Claude"):
+        log("Couldn't find the Claude window")
+        return
+    time.sleep(0.8)
+    _win_keys("ctrl", "n")                                  # New chat in Claude for Windows
+    if message:
+        time.sleep(1.2)
+        _win_type(message[0].upper() + message[1:])
+        time.sleep(0.2)
+        _win_keys("enter")
+
+
+def run_custom(c, spot, ducked_from):
+    """Run a user-made command. Returns None if nothing matched, else like handle()."""
+    item, rest = _match_custom(c)
+    if not item:
+        return None
+    kind, value = item["type"], (item.get("value") or "").strip()
+    value = value.replace("{rest}", rest).strip()
+    log(f"Custom command: {item['phrase']}")
+    set_vol = False
+    try:
+        if kind == "play":
+            set_vol = handle("play " + value, spot, ducked_from, depth=1)
+        elif kind == "command":
+            for part in re.split(r"\s*(?:;|\bthen\b|\band then\b)\s*", value):
+                if part.strip():
+                    set_vol = handle(part, spot, ducked_from, depth=1) or set_vol
+                    time.sleep(0.3)
+        elif kind == "website":
+            import webbrowser
+            webbrowser.open(value if re.match(r"^[a-z]+://", value) else "https://" + value)
+        elif kind == "app":
+            os.startfile(os.path.expandvars(value))
+        elif kind == "say":
+            speak(value, force=True)
+        elif kind == "claude":
+            speak("Opening Claude." if not value else "Asking Claude.")
+            claude_new_chat(value)
+    except Exception as e:
+        log(f"Custom command failed: {e}")
+    return set_vol
+
+
+def handle(cmd, spot, ducked_from, depth=0):
+    """Run one command. Returns True if it set the volume itself."""
+    sp = spot.sp
+    c = clean(cmd)
+    if not c:
+        speak("Didn't catch that.")
+        return False
+    log(f"Heard: \"{c}\"")
+    if depth == 0:
+        res = run_custom(c, spot, ducked_from)
+        if res is not None:
+            return res
+
+    # --- volume
+    # --- volume by numbers / percent
+    vol = parse_volume_command(c)
+    if vol:
+        mode, n = vol
+        if mode == "set":
+            v = spot.set_volume(n)
+        else:
+            base = ducked_from if ducked_from is not None else (spot.volume() or 50)
+            v = spot.set_volume(base + (n if mode == "up" else -n))
+        log(f"Volume {v}%")
+        speak(f"Volume {v}.")
+        return True
+    # --- shuffle
+    # "play my gym playlist on shuffle" -> shuffle on, then play
+    m = re.match(r"(play|put on|throw on) (.+?) (?:on shuffle|shuffled|in shuffle|and shuffle(?: it)?)$", c)
+    if m:
+        spot.call(sp.shuffle, True)
+        log("Shuffle on")
+        c = f"{m.group(1)} {m.group(2)}"
+    elif re.search(r"\b(stop|turn off|no|cancel|disable|un) ?shuffl(e|ing)\b|\bshuffle off\b|"
+                   r"\bin order\b|\bdon't shuffle\b|\bnot shuffled\b", c):
+        spot.call(sp.shuffle, False)
+        log("Shuffle off")
+        return False
+    elif re.search(r"\bshuffl(e|ing)\b|\bmix (it|this|them|everything|the (songs|album|playlist)) up\b|"
+                   r"\brandom order\b|\brandomi[sz]e\b", c):
+        spot.call(sp.shuffle, True)
+        log("Shuffle on")
+        return False
+
+    # --- loop / repeat
+    if re.search(r"\b(stop|turn off|no|cancel|disable|un) ?(the )?(loop|looping|repeat|repeating)\b|"
+                 r"\b(loop|repeat)(ing)? off\b|\bunloop\b|\bdon't (loop|repeat)\b", c):
+        spot.call(sp.repeat, "off")
+        log("Repeat off")
+        return False
+    if re.search(r"\b(loop|repeat)(ing)? (the )?(album|playlist|all|everything|whole thing|queue)\b", c):
+        spot.call(sp.repeat, "context")
+        log("Repeating the album/playlist")
+        return False
+    if re.search(r"\bloop\b|\blooping\b|\bon repeat\b|\brepeat (this|it|song|track|one|that)\b|^repeat( on)?$", c):
+        spot.call(sp.repeat, "track")
+        log("Looping this song")
+        return False
+
+    action = match_action(c)
+    if action:
+        if action.startswith("vol") or action in ("mute", "unmute"):
+            base = ducked_from if ducked_from is not None else (spot.volume() or 50)
+            if action == "mute":
+                spot._unmute_to = base
+                spot.set_volume(0)
+            elif action == "unmute":
+                v = spot.set_volume(getattr(spot, "_unmute_to", None) or 50)
+                speak(f"Volume {v}.")
+            else:
+                step = VOLUME_STEP * (2 if action.endswith("_big") else 1)
+                sign = 1 if action.startswith("vol_up") else -1
+                speak(f"Volume {spot.set_volume(base + sign * step)}.")
+            return True
+        if action == "pause":
+            spot.call(sp.pause_playback)
+            ack("pause")
+        elif action == "play":
+            spot.call(sp.start_playback)
+            ack("play")
+        elif action == "next":
+            spot.call(sp.next_track)
+            ack("next")
+        elif action == "previous":
+            spot.call(sp.previous_track)
+            ack("previous")
+        elif action == "restart":
+            spot.call(sp.seek_track, 0)
+            ack("restart")
+        return False
+
+    # --- modes
+    m = re.fullmatch(r"(?:turn )?repeat(?: (on|off|this song|this|one))?", c)
+    if m:
+        st = m.group(1)
+        mode = "off" if st == "off" else ("track" if st in ("this song", "this", "one") else "context")
+        spot.call(sp.repeat, mode)
+        speak("Repeat " + {"off": "off.", "track": "this song.", "context": "on."}[mode])
+        return False
+
+    # --- make a playlist from your listening
+    m = re.search(r"\b(make|create|build|generate|put together)\b.*\bplaylist\b(?:.*\b(?:called|named) (.+))?", c)
+    if m:
+        name = (m.group(2) or "").strip().title() or None
+        if re.search(r"\b(been|lately|recently|this week|today)\b", c):
+            mode = "mix"                      # "based on what I've been listening to"
+        elif re.search(r"\b(like this|like this song|like this artist|similar|"
+                       r"(i'm|i am|im) listening to|playing (now|right now)|this song|current)\b", c):
+            mode = "like_this"                # "based on what I'm listening to"
+        elif re.search(r"\btop\b|\bfavorite|\bfavourite|\bmost played\b", c):
+            mode = "top"
+        else:
+            mode = "mix"
+        make_playlist(spot, mode, name)
+        return False
+
+    # --- info / library
+    if re.search(r"(what s playing|what is playing|what song is this|what s this song|who is this|who sings this|what is this)", c.replace("'", " ")):
+        pb = spot.playback()
+        item = pb and pb.get("item")
+        if item:
+            speak(f"{item['name']} by {', '.join(a['name'] for a in item['artists'])}.")
+        else:
+            speak("Nothing's playing.")
+        return False
+    if re.search(r"\b(like this|like it|save this|love this|add (this|it) to (my )?liked)", c):
+        pb = spot.playback()
+        item = pb and pb.get("item")
+        if item:
+            sp.current_user_saved_tracks_add([item["id"]])
+            speak("Saved to your Liked Songs.")
+        return False
+
+    # --- queue
+    m = re.fullmatch(r"(?:queue|add) (.+?)(?: to (?:the )?queue)?", c)
+    if m and (c.startswith("queue") or "queue" in c):
+        q = m.group(1)
+        q = re.sub(r" by ", " artist:", q, count=1) if " by " in q else q
+        track = spot.search_one(q, "track")
+        if track:
+            spot.call(sp.add_to_queue, track["uri"])
+            speak(f"Queued {track['name']}.")
+        else:
+            speak("Couldn't find that one.")
+        return False
+
+    # --- play something specific
+    m = re.match(r"(?:play|put on|throw on|start) (.+)", c)
+    if not m:
+        speak("Not sure what to do with that.")
+        return False
+    what = m.group(1).strip()
+
+    if re.fullmatch(r"(my |the )?(liked songs|liked|likes|like songs|liked music|favorites|favourites|saved songs|my music)( playlist)?", what):
+        try:
+            spot.call(sp.start_playback, context_uri=f"spotify:user:{spot.user_id}:collection")
+        except Exception:
+            # fallback: queue up the most recent 50 liked songs
+            saved = sp.current_user_saved_tracks(limit=50)["items"]
+            uris = [i["track"]["uri"] for i in saved if i.get("track")]
+            if uris:
+                spot.call(sp.start_playback, uris=uris)
+        log("Playing your Liked Songs")
+        speak("Playing your liked songs.")
+        return False
+
+    m = re.fullmatch(r"(?:my |the )?(.+?) playlist|(?:the )?playlist (.+)|my (.+)", what)
+    if m:
+        name = next(g for g in m.groups() if g)
+        pl = spot.find_my_playlist(name)
+        if not pl and "playlist" in what:
+            pl = spot.search_one(name, "playlist")
+        if pl:
+            spot.call(sp.start_playback, context_uri=pl["uri"])
+            speak(f"Playing {pl['name']}.")
+            return False
+
+    # an exact-ish match to one of your own playlists wins over a catalog search
+    pl = spot.find_my_playlist(what, cutoff=0.85)
+    if pl:
+        spot.call(sp.start_playback, context_uri=pl["uri"])
+        speak(f"Playing {pl['name']}.")
+        return False
+
+    item, kind = find_music(sp, what)
+    if not item:
+        speak("Couldn't find that.")
+        return False
+    if kind == "track":
+        spot.call(sp.start_playback, uris=[item["uri"]])
+    else:
+        spot.call(sp.start_playback, context_uri=item["uri"])
+    who = ", ".join(a["name"] for a in item.get("artists", [])) or (item.get("owner") or {}).get("display_name", "")
+    log(f"Playing {kind}: {item['name']}" + (f" by {who}" if who and kind != "artist" else ""))
+    speak(f"Playing {item['name']}.")
+    return False
+
+
+def _norm(t):
+    t = re.sub(r"\(.*?\)|\[.*?\]| - .*$", "", t.lower())      # drop (feat. ...), [Deluxe], - Remastered
+    return re.sub(r"[^a-z0-9 ]", "", t).strip()
+
+
+def _sim(a, b):
+    a, b = _norm(a), _norm(b)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    r = difflib.SequenceMatcher(None, a, b).ratio()
+    return max(r, 0.9 if (a in b or b in a) and min(len(a), len(b)) >= 4 else 0)
+
+
+def _artist_tracks(sp, artist_name, limit=10):
+    try:
+        res = sp.search(q=f'artist:"{artist_name}"', type="track", limit=limit)
+        return [t for t in res["tracks"]["items"] if t
+                and any(_sim(a["name"], artist_name) > 0.85 for a in t["artists"])]
+    except Exception:
+        return []
+
+
+def lastfm(method, **params):
+    """Call Last.fm's free API. Returns parsed JSON or {}."""
+    if not LASTFM_API_KEY:
+        return {}
+    import requests
+    try:
+        r = requests.get("https://ws.audioscrobbler.com/2.0/", timeout=8, params=dict(
+            method=method, api_key=LASTFM_API_KEY, format="json", autocorrect=1, **params))
+        return r.json() if r.ok else {}
+    except Exception:
+        return {}
+
+
+def deezer(path, **params):
+    """Deezer's public catalog API: free, no key or account needed."""
+    import requests
+    try:
+        r = requests.get("https://api.deezer.com/" + path, params=params, timeout=8)
+        data = r.json() if r.ok else {}
+        return {} if "error" in data else data
+    except Exception:
+        return {}
+
+
+def _deezer_artist_id(name):
+    for a in deezer("search/artist", q=name, limit=5).get("data", []):
+        if _sim(name, a.get("name", "")) >= 0.85:
+            return a["id"]
+    return None
+
+
+def similar_tracks(artist, title, limit=50):
+    """[(title, artist), ...] of songs like this one.
+    Uses Last.fm if you have a key, otherwise Deezer's artist radio (free)."""
+    if LASTFM_API_KEY:
+        data = lastfm("track.getsimilar", artist=artist, track=title, limit=limit)
+        out = [(t["name"], t["artist"]["name"]) for t in (data.get("similartracks") or {}).get("track", [])
+               if isinstance(t, dict) and t.get("artist")]
+        if out:
+            return out
+    aid = _deezer_artist_id(artist)
+    if not aid:
+        return []
+    radio = deezer(f"artist/{aid}/radio", limit=limit).get("data", [])
+    out = [(t.get("title_short") or t["title"], t["artist"]["name"]) for t in radio if t.get("artist")]
+    # Deezer's radio leans on the seed artist; keep a few of theirs, mostly others
+    same = [x for x in out if _sim(x[1], artist) >= 0.85][:4]
+    other = [x for x in out if _sim(x[1], artist) < 0.85]
+    return other + same
+
+
+def similar_artists(artist, limit=10):
+    if LASTFM_API_KEY:
+        data = lastfm("artist.getsimilar", artist=artist, limit=limit)
+        out = [a["name"] for a in (data.get("similarartists") or {}).get("artist", []) if isinstance(a, dict)]
+        if out:
+            return out
+    aid = _deezer_artist_id(artist)
+    if not aid:
+        return []
+    return [a["name"] for a in deezer(f"artist/{aid}/related", limit=limit).get("data", [])]
+
+
+def spotify_find_track(sp, title, artist):
+    """Find a specific song on Spotify, tolerant of small naming differences."""
+    try:
+        res = sp.search(q=f"{title} {artist}", type="track", limit=5)
+    except Exception:
+        return None
+    for t in res["tracks"]["items"]:
+        if t and _sim(title, t["name"]) >= 0.7 and any(_sim(artist, a["name"]) >= 0.8 for a in t["artists"]):
+            return t
+    return None
+
+
+def add_similar(sp, add, seeds, want, have_fn):
+    """Fill up with songs Last.fm says are similar to the seed songs."""
+    found = 0
+    per_seed = max(10, want // max(1, len(seeds)) * 2)
+    candidates = []
+    for title, artist in seeds:
+        candidates.append(similar_tracks(artist, title, limit=per_seed))
+    # interleave so one seed doesn't dominate
+    order = [c for group in zip(*[c + [None] * (per_seed - len(c)) for c in candidates]) for c in group if c]
+    for title, artist in order:
+        if have_fn() >= want:
+            break
+        t = spotify_find_track(sp, title, artist)
+        if t:
+            add(t); found += 1
+    if have_fn() < want:                      # top up with songs by similar artists
+        artists = []
+        for _, artist in seeds[:3]:
+            artists += similar_artists(artist, 8)
+        for a in artists:
+            if have_fn() >= want:
+                break
+            for t in _artist_tracks(sp, a, 5)[:2]:
+                add(t); found += 1
+    return found
+
+
+def make_playlist(spot, mode, name=None):
+    """Build a playlist from your own listening and start playing it.
+    mode: 'mix' (recent + top + more from those artists), 'top' (your top songs),
+          'like_this' (more from the artist playing now and your related favorites)."""
+    sp = spot.sp
+    tracks, seen = [], set()
+
+    def add(t):
+        if t and t.get("uri") and t["uri"] not in seen and not t.get("is_local"):
+            seen.add(t["uri"]); tracks.append(t)
+
+    def recent():
+        try:
+            return [i["track"] for i in sp.current_user_recently_played(limit=50)["items"]]
+        except Exception:
+            return []
+
+    def top(term):
+        try:
+            return sp.current_user_top_tracks(limit=50, time_range=term)["items"]
+        except Exception:
+            return []
+
+    if mode == "top":
+        for t in top("short_term") + top("medium_term"):
+            add(t)
+        tracks = tracks[:50]
+        default = "My Top Songs"
+    elif mode == "like_this":
+        pb = spot.playback()
+        item = pb and pb.get("item")
+        if not item:
+            speak("Nothing's playing to base it on.")
+            log("Nothing playing to base the playlist on")
+            return
+        add(item)
+        main = item["artists"][0]["name"]
+        log(f"Finding songs like {item['name']} by {main}…")
+        add_similar(sp, add, [(item["name"], main)], 40, lambda: len(tracks))
+        if len(tracks) < 15:
+            for t in _artist_tracks(sp, main, 10):
+                add(t)
+            for t in recent() + top("short_term"):
+                if len(tracks) >= 30:
+                    break
+                add(t)
+        default = f"Like {item['name']}"
+    else:
+        own = recent() + top("short_term")
+        if True:
+            # half your own favourites, half new songs similar to them
+            counts = {}
+            for t in own:
+                key = (t["name"], t["artists"][0]["name"])
+                counts[key] = counts.get(key, 0) + 1
+            seeds = sorted(counts, key=counts.get, reverse=True)[:5]
+            for t in own[:25]:
+                add(t)
+            log("Finding similar songs…")
+            add_similar(sp, add, seeds, 50, lambda: len(tracks))
+        else:
+            for t in own:
+                add(t)
+            counts = {}
+            for t in list(tracks):
+                for a in t["artists"][:1]:
+                    counts[a["name"]] = counts.get(a["name"], 0) + 1
+            for artist in sorted(counts, key=counts.get, reverse=True)[:6]:
+                for t in _artist_tracks(sp, artist, 10)[:4]:
+                    add(t)
+        default = "Jarvis Mix"
+
+    if not tracks:
+        speak("I couldn't find enough of your listening to make one.")
+        log("Not enough listening history to build a playlist")
+        return
+    if mode != "top":
+        random.shuffle(tracks)
+    tracks = tracks[:100]
+    title = name or f"{default} {time.strftime('%b %d')}"
+    try:
+        pl = sp._post("me/playlists", payload={
+            "name": title, "public": False,
+            "description": "Made by voice with Spotify Voice"})
+        uris = [t["uri"] for t in tracks]
+        for i in range(0, len(uris), 100):
+            try:
+                sp._post(f"playlists/{pl['id']}/items", payload={"uris": uris[i:i + 100]})
+            except Exception:
+                sp._post(f"playlists/{pl['id']}/tracks", payload={"uris": uris[i:i + 100]})
+    except Exception as e:
+        log(f"Couldn't create the playlist: {e}")
+        speak("Spotify wouldn't let me make the playlist.")
+        return
+    spot._playlists = None                       # refresh the cached list
+    time.sleep(0.5)
+    spot.call(sp.start_playback, context_uri=pl["uri"])
+    log(f"Made and playing playlist '{title}' ({len(tracks)} songs)")
+    speak(f"Made {title}.")
+
+
+def find_music(sp, what):
+    """Work out whether 'what' is a song, album, artist or playlist and find
+    the best match. Handles 'octane by don toliver', 'the album octane',
+    'some drake', and misspelled names (Spotify's search is fuzzy; we avoid
+    strict field filters that fail on a single wrong letter)."""
+    hint = None
+    w = what.strip()
+    for pattern, k in [(r"^(?:the )?albums? (.+)", "album"), (r"^(.+?) (?:the )?album$", "album"),
+                       (r"^(?:the )?(?:song|track) (.+)", "track"), (r"^(.+?) (?:the )?(?:song|track)$", "track"),
+                       (r"^(?:some |songs by |music by |stuff by |the artist |artist )(.+)", "artist"),
+                       (r"^(?:the )?playlist (.+)", "playlist"), (r"^(.+?) playlist$", "playlist")]:
+        m = re.match(pattern, w)
+        if m:
+            w, hint = m.group(1).strip(), k
+            break
+    title, artist = (w.rsplit(" by ", 1) + [""])[:2] if " by " in w else (w, "")
+    title, artist = title.strip(), artist.strip()
+    if hint == "artist":
+        title, artist = "", w
+
+    query = f"{title} {artist}".strip()
+    res = sp.search(q=query, type="track,album,artist,playlist", limit=8)
+
+    best, best_kind, best_score = None, None, 0.0
+    for kind in ("track", "album", "artist", "playlist"):
+        for i, item in enumerate((res.get(kind + "s") or {}).get("items") or []):
+            if not item:
+                continue
+            rank_bonus = 0.04 * (8 - i) / 8            # Spotify's own ranking as a tie-breaker
+            if kind == "artist":
+                score = _sim(artist or title, item["name"])
+                if title and artist:                     # "X by Y" is a song/album, not an artist
+                    score *= 0.6
+            else:
+                name_score = _sim(title, item["name"]) if title else 0.5
+                if artist:
+                    if kind == "playlist":
+                        art_score = 0.3
+                    else:
+                        art_score = max((_sim(artist, a["name"]) for a in item.get("artists", [])), default=0)
+                    score = 0.6 * name_score + 0.4 * art_score
+                else:
+                    score = name_score
+                if kind == "playlist":
+                    score *= 0.85                        # prefer real releases over random playlists
+            if hint == kind:
+                score += 0.25
+            elif hint and kind != hint:
+                score -= 0.15
+            score += rank_bonus
+            if score > best_score:
+                best, best_kind, best_score = item, kind, score
+    return (best, best_kind) if best_score >= 0.45 else (None, None)
+
+
+# ---------------------------------------------------------------- audio
+class Listener:
+    """Mic input. Opens the mic at its own sample rate and converts to 16 kHz,
+    and if a mic sends no audio it tries the next one automatically."""
+
+    HOSTAPI_ORDER = ["MME", "Windows WASAPI", "Windows DirectSound"]
+    SKIP_NAMES = ("stereo mix", "sound mapper", "primary sound capture", "what u hear", "loopback")
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.stream = None
+        for dev in self._candidates():
+            if self._try(dev):
+                return
+        print("\nNo microphone sent any audio.\n"
+              "  1. Windows Settings > Privacy & security > Microphone: turn on\n"
+              "     'Microphone access' and 'Let desktop apps access your microphone'.\n"
+              "  2. Run:  run.bat --list-mics  and put your mic's number in .env as MIC_INDEX=\n")
+        raise SystemExit(1)
+
+    def _candidates(self):
+        devices = sd.query_devices()
+        apis = [h["name"] for h in sd.query_hostapis()]
+        if MIC_INDEX.isdigit():
+            return [int(MIC_INDEX)]
+        out = []
+        try:
+            d = sd.default.device[0]
+            if d is not None and d >= 0:
+                out.append(int(d))
+        except Exception:
+            pass
+        ranked = []
+        for i, d in enumerate(devices):
+            if d["max_input_channels"] < 1 or any(x in d["name"].lower() for x in self.SKIP_NAMES):
+                continue
+            api = apis[d["hostapi"]]
+            if api not in self.HOSTAPI_ORDER:
+                continue
+            ranked.append((self.HOSTAPI_ORDER.index(api), i))
+        out += [i for _, i in sorted(ranked) if i not in out]
+        return out
+
+    def _try(self, dev):
+        info = sd.query_devices(dev)
+        rate = int(info["default_samplerate"]) or SAMPLE_RATE
+        block = int(round(rate * CHUNK / SAMPLE_RATE))
+        src = np.linspace(0, block - 1, CHUNK)
+        idx = np.arange(block)
+
+        def cb(indata, frames, t, status):
+            mono = indata[:, 0]
+            if len(mono) != block:
+                return
+            res = np.interp(src, idx, mono) if rate != SAMPLE_RATE else mono
+            self.q.put(np.clip(res * 32767, -32768, 32767).astype(np.int16))
+
+        try:
+            stream = sd.InputStream(samplerate=rate, channels=1, dtype="float32",
+                                    blocksize=block, device=dev, callback=cb)
+            stream.start()
+        except Exception as e:
+            log(f"Mic '{info['name']}' wouldn't open ({e.__class__.__name__}), trying the next one")
+            return False
+        try:
+            self.q.get(timeout=2.5)
+        except queue.Empty:
+            log(f"Mic '{info['name']}' sent no audio, trying the next one")
+            stream.stop(); stream.close()
+            return False
+        self.stream = stream
+        log(f"Using mic: {info['name']}")
+        return True
+
+    def frame(self):
+        while True:
+            if STOP.is_set():
+                raise Stopped()
+            try:
+                return self.q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+    def flush(self):
+        while not self.q.empty():
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+
+    def calibrate(self, seconds=1.0):
+        frames = [self.frame() for _ in range(int(seconds * SAMPLE_RATE / CHUNK))]
+        noise = float(np.sqrt(np.mean(np.concatenate(frames).astype(np.float32) ** 2)))
+        if noise < 1:
+            log("Warning: the mic is sending pure silence. Check Windows mic privacy settings, "
+                "or set MIC_INDEX in .env (run.bat --list-mics).")
+        self.speech_threshold = min(max(350.0, noise * 2.5), 1200.0)
+        log(f"Mic noise floor {noise:.0f}, speech threshold {self.speech_threshold:.0f}")
+
+    def record_command(self, already_talking=False):
+        """Record until you stop talking. Returns float32 audio or None."""
+        chunks, started, quiet, t0 = [], already_talking, 0.0, time.time()
+        frame_s = CHUNK / SAMPLE_RATE
+        while True:
+            f = self.frame()
+            chunks.append(f)
+            rms = float(np.sqrt(np.mean(f.astype(np.float32) ** 2)))
+            if rms > self.speech_threshold:
+                started, quiet = True, 0.0
+            elif started:
+                quiet += frame_s
+            elapsed = time.time() - t0
+            if started and quiet >= END_SILENCE:
+                break
+            if not started and elapsed >= NO_SPEECH_TIMEOUT:
+                return None
+            if elapsed >= MAX_COMMAND_SECONDS:
+                break
+        return np.concatenate(chunks).astype(np.float32) / 32768.0
+
+
+# ---------------------------------------------------------------- wake word
+OWW_BUILTINS = {"hey_jarvis", "alexa", "hey_mycroft", "hey_rhasspy"}
+
+
+class WakeDetector:
+    """Built-in openWakeWord models, a custom .onnx, or any phrase via Vosk."""
+
+    def __init__(self, word):
+        self.word = word
+        if word in OWW_BUILTINS or word.endswith(".onnx"):
+            import openwakeword
+            from openwakeword.model import Model
+            self.kind = "oww"
+            try:                                   # already downloaded / bundled with the app
+                self.model = Model(wakeword_models=[word], inference_framework="onnx")
+            except Exception:
+                if word in OWW_BUILTINS:
+                    openwakeword.utils.download_models([word])
+                self.model = Model(wakeword_models=[word], inference_framework="onnx")
+        else:
+            # Any phrase, e.g. "hey spotify". Vosk only listens for that
+            # phrase (plus "unknown"), which keeps it light and offline.
+            from vosk import Model, KaldiRecognizer, SetLogLevel
+            import json
+            SetLogLevel(-1)
+            self.json = json
+            self.kind = "vosk"
+            bundled = os.path.join(HERE, "models", "vosk-en")
+            mine = os.path.join(DATA_DIR, "models", "vosk-en")
+            path = next((x for x in (bundled, mine) if os.path.isdir(x)), None)
+            self.model = Model(model_path=path) if path else Model(lang="en-us")   # downloads once
+            self.variants = self._variants(word.replace("_", " ").split())
+            log(f"Listening for: {', '.join(self.variants)}")
+            grammar = json.dumps(self.variants + ["[unk]"])
+            self.rec = KaldiRecognizer(self.model, SAMPLE_RATE, grammar)
+            self.rec.SetWords(True)
+
+    SOUNDALIKES = {"spotify": ["spot if i", "spot a fly", "spot of i", "spot ify"],
+                   "claude": ["clyde", "clod"]}
+
+    def _known(self, w):
+        try:
+            return self.model.find_word(w) != -1
+        except Exception:
+            return True
+
+    def _variants(self, words):
+        # each word -> itself if the model knows it, else known sound-alikes
+        options = []
+        for w in words:
+            alts = [w] if self._known(w) else []
+            if not alts:
+                alts = [a for a in self.SOUNDALIKES.get(w, []) if all(self._known(x) for x in a.split())]
+            if not alts:
+                log(f"Warning: the speech model doesn't know the word '{w}'. Pick another wake word.")
+                alts = [w]
+            options.append(alts)
+        phrases = [""]
+        for alts in options:
+            phrases = [(p + " " + a).strip() for p in phrases for a in alts]
+        return phrases
+
+    def heard(self, frame):
+        if self.kind == "oww":
+            return max(self.model.predict(frame).values()) >= WAKE_THRESHOLD
+        if self.rec.AcceptWaveform(frame.tobytes()):
+            text = self.json.loads(self.rec.Result()).get("text", "")
+        else:
+            text = self.json.loads(self.rec.PartialResult()).get("partial", "")
+        # Vosk is only the fast first pass; Whisper double-checks every hit.
+        padded = f" {text} "
+        return any(f" {v} " in padded for v in self.variants)
+
+    def reset(self):
+        if self.kind == "oww":
+            self.model.reset()
+        else:
+            self.rec.Reset()
+
+
+def confirm_wake(whisper, audio_int16):
+    """Second opinion from Whisper so humming, singing or random noise
+    doesn't count as the wake word."""
+    audio = audio_int16.astype(np.float32) / 32768.0
+    try:
+        segs, _ = transcribe(whisper, audio, beam_size=3)
+        text = clean_wake_text(" ".join(x.text for x in segs))
+    except Exception:
+        return True
+    phrase = WAKE_WORD.replace("_", " ").lower()
+    ok = wake_text_matches(text, phrase)
+    if not ok:
+        log(f"(ignored: sounded like \"{text or '...'}\")")
+    return ok
+
+
+HOTWORDS = ("Spotify, skip, next, pause, play, resume, continue, volume, louder, quieter, "
+            "playlist, shuffle, previous, back")
+
+
+def transcribe(model, audio, beam_size=5):
+    """Whisper with a nudge toward the words this app cares about.
+    Hotwords bias spelling (Spotify, skip...) without making it invent them."""
+    kw = dict(language="en", beam_size=beam_size, vad_filter=True,
+              condition_on_previous_text=False, no_speech_threshold=0.5)
+    try:
+        segs, info = model.transcribe(audio, hotwords=HOTWORDS, **kw)
+    except TypeError:                       # older faster-whisper without hotwords
+        segs, info = model.transcribe(audio, **kw)
+    # drop segments Whisper itself thinks are probably not speech (music, noise)
+    return [x for x in segs if getattr(x, "no_speech_prob", 0) < 0.6], info
+
+
+def wake_text_matches(text, phrase):
+    """Fuzzy check: Whisper often writes 'hey spotify' as 'hey spot a f',
+    'hey spotif', 'hey spotty five' and so on."""
+    squashed = text.replace(" ", "")
+    target = phrase.split()[-1]
+    if target in squashed:
+        return True
+    if target == "spotify" and re.search(r"hey ?sp[aeo]", squashed):
+        return True
+    p = phrase.replace(" ", "")
+    words = text.split()
+    best = 0.0
+    for i in range(len(words)):                 # every run of words, squashed together
+        for j in range(i + 1, min(len(words), i + 5) + 1):
+            chunk = "".join(words[i:j])
+            best = max(best, difflib.SequenceMatcher(None, chunk, p).ratio())
+    return best >= 0.72
+
+
+def text_after_wake(text, phrase):
+    """Return what was said after the wake phrase ('hey spotify skip' -> 'skip')."""
+    words = clean_wake_text(text).split()
+    p = phrase.replace(" ", "")
+    best, end = 0.0, 0
+    for i in range(len(words)):
+        for j in range(i + 1, min(len(words), i + 5) + 1):
+            r = difflib.SequenceMatcher(None, "".join(words[i:j]), p).ratio()
+            if r > best or (r == best and j < end):
+                best, end = r, j
+    rest = words[end:] if best >= 0.6 else words
+    return " ".join(rest)
+
+
+def clean_wake_text(t):
+    return re.sub(r"[^a-z ]", "", t.lower()).strip()
+
+
+def raise_priority():
+    """Ask Windows to give this a bit more CPU priority than normal apps,
+    so a game in the foreground doesn't make it fall behind."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ABOVE_NORMAL = 0x00008000
+        k32 = ctypes.windll.kernel32
+        k32.SetPriorityClass(k32.GetCurrentProcess(), ABOVE_NORMAL)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- main
+def main():
+    if "--list-mics" in sys.argv:
+        print(sd.query_devices())
+        print("\nPut the number of your mic in .env as MIC_INDEX=<number>")
+        return
+
+    cid = os.getenv("SPOTIPY_CLIENT_ID", "")
+    if not cid or cid.startswith("paste_"):
+        print("Missing SPOTIPY_CLIENT_ID. Put your Spotify keys in .env.")
+        return
+
+    raise_priority()
+    log("Connecting to Spotify…")
+    spot = SpotifyControl()
+
+    warm_up_voice()
+    log("Loading wake word model…")
+    wake = WakeDetector(WAKE_WORD)
+
+    log(f"Loading speech model ({WHISPER_MODEL})… first run downloads it")
+    from faster_whisper import WhisperModel
+    # CPU is plenty fast for short commands and avoids needing NVIDIA's CUDA libraries
+    # If the model files were downloaded by hand into models\<name>\, use them
+    # (for PCs where antivirus blocks Python from downloading).
+    local_model = os.path.join(DATA_DIR, "models", WHISPER_MODEL)
+    for cand in (local_model, os.path.join(HERE, "models", WHISPER_MODEL)):
+        if os.path.isfile(os.path.join(cand, "model.bin")):
+            local_model = cand
+            break
+    source = local_model if os.path.isfile(os.path.join(local_model, "model.bin")) else WHISPER_MODEL
+    try:
+        whisper = WhisperModel(source, device=os.getenv("WHISPER_DEVICE", "cpu"), compute_type="int8")
+    except Exception as e:
+        repo = f"https://huggingface.co/Systran/faster-whisper-{WHISPER_MODEL}/tree/main"
+        print(f"\nCouldn't download the speech model ({e.__class__.__name__}).\n"
+              f"Something (often antivirus) is blocking Python from reaching Hugging Face.\n"
+              f"Fix: download these 4 files in your browser from\n  {repo}\n"
+              f"  config.json, model.bin, tokenizer.json, vocabulary.txt\n"
+              f"and put them in this folder:\n  {local_model}\n"
+              f"Then start it again.\n")
+        raise SystemExit(1)
+    # a tiny, very fast model just for double-checking the wake word
+    checker = whisper   # same model double-checks the wake word (tiny.en misheard it too often)
+
+    mic = Listener()
+    log("Calibrating mic, stay quiet for a second…")
+    mic.calibrate()
+    pretty = WAKE_WORD.replace("_", " ").title()
+    import collections
+    recent = collections.deque(maxlen=int(2.5 * SAMPLE_RATE / CHUNK))   # last 2.5 s of audio
+    log(f"Ready. Say \"{pretty}\" then your command.")
+
+    try:
+        while True:
+            f = mic.frame()
+            recent.append(f)
+            if not wake.heard(f):
+                continue
+            if wake.kind == "vosk" and not confirm_wake(checker, np.concatenate(recent)):
+                wake.reset()
+                mic.flush()          # drop any backlog so it stays real-time
+                continue
+
+            log("Wake word!")
+            chime()
+            ducked_from = None
+
+            def duck():
+                nonlocal ducked_from
+                pb = spot.playback()
+                if pb and pb.get("is_playing") and pb.get("device"):
+                    v = pb["device"].get("volume_percent")
+                    if v and v > DUCK_VOLUME:
+                        ducked_from = v
+                        try:
+                            spot.set_volume(DUCK_VOLUME)
+                        except Exception:
+                            ducked_from = None
+            duck_thread = threading.Thread(target=duck, daemon=True)
+            duck_thread.start()
+
+            tail = list(recent)[-int(1.2 * SAMPLE_RATE / CHUNK):]     # the "hey spotify" part
+            last_rms = float(np.sqrt(np.mean(tail[-1].astype(np.float32) ** 2))) if tail else 0
+            audio = mic.record_command(already_talking=last_rms > mic.speech_threshold)
+            duck_thread.join()
+            set_vol = False
+            try:
+                parts = [np.concatenate(tail).astype(np.float32) / 32768.0] if tail else []
+                if audio is not None:
+                    parts.append(audio)
+                segments, _ = transcribe(whisper, np.concatenate(parts), beam_size=5)
+                heard = " ".join(s.text for s in segments).strip()
+                text = text_after_wake(heard, WAKE_WORD.replace("_", " ").lower())
+                if not text:
+                    log(f"No command heard. (heard: \"{heard}\")")
+                else:
+                    set_vol = handle(text, spot, ducked_from)
+            except Exception as e:
+                log(f"Error: {e}")
+                speak("Something went wrong with Spotify.")
+            finally:
+                if ducked_from is not None and not set_vol:
+                    try:
+                        spot.set_volume(ducked_from)
+                    except Exception:
+                        pass
+
+            wake.reset()
+            mic.flush()
+    except (KeyboardInterrupt, Stopped):
+        log("Stopped.")
+    finally:
+        try:
+            mic.stream.stop(); mic.stream.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

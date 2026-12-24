@@ -1,0 +1,23 @@
+Spotify Voice lets you control Spotify with your voice.
+Say "Hey Jarvis", then a command, like "Hey Jarvis, skip" or "Hey Jarvis, play some Drake".
+
+BEFORE YOU START, YOU NEED:
+  - Spotify Premium
+  - The Spotify desktop app open on this PC
+  - A microphone
+
+WHAT HAPPENS NEXT:
+  1. Click Next to install. It takes under a minute and needs no admin password.
+  2. When it finishes, Spotify Voice opens and walks you through setup:
+       - Make your free Spotify key (it shows you how).
+       - Sign in to Spotify in your browser and click Agree.
+       - Say "Hey Jarvis, skip" to test it.
+  3. That's it. Change the wake word, mic and sounds any time in Settings.
+
+YOUR OWN SPOTIFY KEY:
+  Setup shows you how to make a free key on developer.spotify.com
+  (about two minutes). It's tied to your own Spotify account.
+
+IF YOUR MIC IS SILENT:
+  Windows Settings > Privacy & security > Microphone > turn on
+  "Let desktop apps access your microphone".
