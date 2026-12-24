@@ -670,8 +670,132 @@ def _open_claude_app():
     return True
 
 
-def claude_new_chat(message=""):
-    """Open the Claude desktop app, start a new chat, and optionally send a message."""
+def _find_window(title_part):
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(hwnd, _):
+        if u.IsWindowVisible(hwnd):
+            n = u.GetWindowTextLengthW(hwnd)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                u.GetWindowTextW(hwnd, buf, n + 1)
+                if title_part.lower() in buf.value.lower() and "spotify voice" not in buf.value.lower():
+                    found.append(hwnd)
+        return True
+    u.EnumWindows(cb, 0)
+    return found[0] if found else None
+
+
+class _UIA:
+    """Reads and clicks things inside another app's window (Windows UI Automation)."""
+
+    def __init__(self):
+        import comtypes
+        import comtypes.client
+        try:
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+        comtypes.client.GetModule("UIAutomationCore.dll")
+        from comtypes.gen import UIAutomationClient as U
+        self.U = U
+        self.uia = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
+
+    def items(self, hwnd):
+        U = self.U
+        root = self.uia.ElementFromHandle(hwnd)
+        arr = root.FindAll(U.TreeScope_Descendants, self.uia.CreateTrueCondition())
+        out = []
+        for i in range(arr.Length):
+            try:
+                e = arr.GetElement(i)
+                out.append((e.CurrentControlType, (e.CurrentName or "").strip(), e))
+            except Exception:
+                pass
+        return out
+
+    def click(self, hwnd, words):
+        U = self.U
+        for ct, name, e in self.items(hwnd):
+            if ct == U.UIA_ButtonControlTypeId and any(w in name.lower() for w in words):
+                try:
+                    pat = e.GetCurrentPattern(U.UIA_InvokePatternId)
+                    pat.QueryInterface(U.IUIAutomationInvokePattern).Invoke()
+                    return name
+                except Exception:
+                    continue
+        return None
+
+    def texts(self, hwnd):
+        U = self.U
+        return [n for ct, n, _ in self.items(hwnd) if ct == U.UIA_TextControlTypeId and n]
+
+
+_CHROME_STOP = ("claude can make mistakes", "reply to claude", "how can i help", "copy", "retry")
+
+
+def _answer_after(texts, question):
+    q = re.sub(r"\W+", " ", question.lower()).strip()[:40]
+    start = None
+    for i, t in enumerate(texts):
+        if q and q in re.sub(r"\W+", " ", t.lower()):
+            start = i
+    if start is None:
+        return ""
+    parts = []
+    for t in texts[start + 1:]:
+        low = t.lower()
+        if any(low.startswith(w) for w in _CHROME_STOP):
+            break
+        parts.append(t)
+    text = " ".join(parts)
+    text = re.sub(r"\s+([.,!?;:])", r"\1", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _read_claude_answer(question, timeout=90):
+    """Wait for Claude's reply in the app window, then say it in the Jarvis voice."""
+    try:
+        ui = _UIA()
+    except Exception as e:
+        log(f"Can't read the Claude window ({e.__class__.__name__})")
+        return
+    end = time.time() + timeout
+    last, same = "", 0
+    time.sleep(3)
+    while time.time() < end and not STOP.is_set():
+        hwnd = _find_window("Claude")
+        if not hwnd:
+            break
+        try:
+            ans = _answer_after(ui.texts(hwnd), question)
+        except Exception:
+            ans = ""
+        if ans and ans == last:
+            same += 1
+            if same >= 3:                                   # stopped changing: Claude is done
+                break
+        else:
+            same = 0
+        last = ans
+        time.sleep(1.2)
+    if not last:
+        log("Couldn't read Claude's answer from the app")
+        return
+    if len(last) > 900:
+        cut = last[:900]
+        last = cut[:cut.rfind(". ") + 1] or cut
+    log(f"Claude: {last}")
+    speak(last, quiet_log=True, force=True)
+
+
+def claude_new_chat(message="", question=False):
+    """Open the Claude desktop app, start a new chat, and optionally send a message.
+    question=True: use a temporary chat and read the answer aloud (if those are switched on)."""
     _open_claude_app()
     if not _focus_window("Claude"):
         log("Couldn't find the Claude window")
@@ -680,9 +804,20 @@ def claude_new_chat(message=""):
     _win_keys("ctrl", "n")                                  # New chat in Claude for Windows
     if message:
         time.sleep(1.2)
+        if question and os.getenv("CLAUDE_TEMP_CHAT", "false").lower() == "true":
+            try:
+                hwnd = _find_window("Claude")
+                hit = _UIA().click(hwnd, ("incognito", "temporary")) if hwnd else None
+                log("Temporary chat" if hit else "Couldn't find the temporary chat button")
+                time.sleep(0.6)
+                _focus_window("Claude", timeout=2)
+            except Exception as e:
+                log(f"Couldn't switch to a temporary chat ({e.__class__.__name__})")
         _win_type(message[0].upper() + message[1:])
         time.sleep(0.2)
         _win_keys("enter")
+        if question and os.getenv("CLAUDE_READ_ALOUD", "false").lower() == "true":
+            threading.Thread(target=_read_claude_answer, args=(message,), daemon=True).start()
 
 
 def run_custom(c, spot, ducked_from):
@@ -711,7 +846,9 @@ def run_custom(c, spot, ducked_from):
             speak(value, force=True)
         elif kind == "claude":
             speak("Opening Claude." if not value else "Asking Claude.")
-            claude_new_chat(value)
+            # "ask claude ..." (uses what you said after the phrase) counts as a question;
+            # "new claude chat" opens a normal, saved chat
+            claude_new_chat(value, question="{rest}" in item.get("value", ""))
     except Exception as e:
         log(f"Custom command failed: {e}")
     return set_vol
@@ -870,7 +1007,7 @@ def handle(cmd, spot, ducked_from, depth=0):
             # anything it can't do goes to Claude as a new chat (only on when CLAUDE_FALLBACK=true)
             log(f"Asking Claude: {cmd}")
             speak("Asking Claude.")
-            claude_new_chat(cmd.strip())
+            claude_new_chat(cmd.strip(), question=True)
             return False
         speak("Not sure what to do with that.")
         return False
