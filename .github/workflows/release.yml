@@ -1,0 +1,72 @@
+# Builds "Spotify Voice Setup.exe" in the cloud and posts it as a GitHub release.
+# To ship an update: change the code, raise the number in version.txt, and commit.
+# Everyone's app then shows "Update available".
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    paths: [version.txt]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content version.txt -Raw).Trim()
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install parts
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller "customtkinter==5.2.2" "kokoro-onnx==0.6.1" pystray pillow requests
+
+      - name: Download voice models
+        run: python prep_models.py
+
+      - name: Package the app
+        shell: cmd
+        run: >
+          pyinstaller --noconfirm --clean --windowed --name "Spotify Voice" --icon app.ico
+          --add-data "app.ico;." --add-data "models;models" --add-data "version.txt;." --add-data "update_repo.txt;."
+          --hidden-import app --hidden-import spotify_voice --hidden-import pyttsx3.drivers.sapi5
+          --collect-all faster_whisper --collect-all ctranslate2 --collect-all openwakeword
+          --collect-all onnxruntime --collect-all tokenizers --collect-all av
+          --collect-all _sounddevice_data --collect-all vosk --collect-submodules comtypes
+          --collect-all customtkinter --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer
+          --hidden-import pystray._win32 --collect-submodules pystray
+          launcher.py
+
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          & $iscc /Q installer.iss
+          if (-not (Test-Path "Spotify Voice Setup.exe")) { throw "Installer was not made" }
+
+      - name: Post the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "v${{ steps.ver.outputs.version }}"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "Spotify Voice Setup.exe" --clobber
+          } else {
+            gh release create $tag "Spotify Voice Setup.exe" --title "Spotify Voice $tag" --notes "Download Spotify Voice Setup.exe below and run it. If you already have the app, it will offer this update by itself."
+          }
