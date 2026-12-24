@@ -111,7 +111,7 @@ _glass_windows = []
 
 
 def use_glass_colors(light=False):
-    global GLASS_ON, GLASS_LIGHT, RIM, RIM_COLOR, BG, FG, CARD, CARD2, LINE, MUTED, GREY, BLUE, RED, GREEN, GREEN_DK, AMBER
+    global GLASS_ON, GLASS_LIGHT, RIM, RIM_COLOR, BG, FG, CARD, CARD2, LINE, MUTED, GREY, BLUE, RED, GREEN, GREEN_DK, AMBER, KNOB, PICKED
     GLASS_ON, GLASS_LIGHT, RIM = True, light, 1
     if light:
         # Dark text can't be drawn over see-through black, so light glass works the other way round:
@@ -119,13 +119,18 @@ def use_glass_colors(light=False):
         BG, FG, CARD, CARD2, LINE = "#eeeef3", "#101014", "#ffffff", "#e9e9ee", "#dcdce2"
         MUTED, GREY, RIM_COLOR = "#4c4c54", "#c9c9d0", "#d3d3db"
         BLUE, RED, GREEN, GREEN_DK, AMBER = "#0066e0", "#d3261c", "#1f9e46", "#1a873b", "#b86200"
+        KNOB, PICKED = "#a3a3ae", "#b9d5ff"
         ctk.set_appearance_mode("light")
     else:
         CARD, CARD2, LINE, MUTED, GREY = "#232327", "#3a3a40", "#46464c", "#d0d0d6", "#6a6a70"
-        BLUE, RED = "#6cbcff", "#ff7a72"            # colors wash out over glass, so lift them a little
+        # colors wash out over glass, so lift them a little
+        BLUE, RED = "#6cbcff", "#ff7a72"
+        PICKED = "#0f55a8"
 
 
 RIM_COLOR = "#6c6c76"
+KNOB = "#ffffff"                 # switch and slider knobs
+PICKED = "#0a6fd6"               # the chosen half of a two-way button
 
 
 def Card(parent):
@@ -192,7 +197,8 @@ def _paint_glass(w, on, tint):
     u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     u.SetWindowCompositionAttribute.argtypes = [wintypes.HWND, ctypes.c_void_p]
     hwnd = u.GetAncestor(w.winfo_id(), 2)
-    alpha = int(255 * (0.42 + 0.48 * tint))            # never so clear that the text gets lost
+    low, high = (0.66, 0.93) if GLASS_LIGHT else (0.42, 0.90)      # never so clear that text gets lost
+    alpha = int(255 * (low + (high - low) * tint))
     accent = Accent(GLASS_STATE if on else 0, 2, (alpha << 24) | (0xFAF5F5 if GLASS_LIGHT else 0x140F0F) if on else 0, 0)
     data = Data(19, ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p), ctypes.sizeof(accent))
     u.SetWindowCompositionAttribute(hwnd, ctypes.byref(data))
@@ -1911,10 +1917,10 @@ class SettingsWindow:
         drop = dict(fg_color=CARD2, button_color=CARD2, button_hover_color=LINE, text_color=FG,
                     dropdown_fg_color=CARD2, dropdown_hover_color=LINE, corner_radius=8,
                     font=(FONT, 13), dropdown_font=(FONT, 13), height=30)
-        slider = dict(progress_color=GREEN, button_color="#ffffff", button_hover_color="#ffffff",
+        slider = dict(progress_color=GREEN, button_color=KNOB, button_hover_color=KNOB,
                       fg_color=GREY, height=18)
-        switch = dict(text="", progress_color=GREEN, fg_color=GREY, button_color="#ffffff",
-                      button_hover_color="#ffffff", switch_width=46, switch_height=26, width=50)
+        switch = dict(text="", progress_color=GREEN, fg_color=GREY, button_color=KNOB,
+                      button_hover_color=KNOB, switch_width=46, switch_height=26, width=50)
 
         def group(header, footer=None):
             ctk.CTkLabel(body, text=header, font=(FONT, 11), text_color=MUTED,
@@ -1965,7 +1971,7 @@ class SettingsWindow:
         self.glass_style = ctk.StringVar(value="Light" if cfg.get("GLASS_STYLE") == "light" else "Dark")
         row(g, "Glass color", lambda f: ctk.CTkSegmentedButton(
             f, values=["Dark", "Light"], variable=self.glass_style, fg_color=CARD2, unselected_color=CARD2,
-            selected_color=BLUE, selected_hover_color=BLUE, unselected_hover_color=LINE,
+            selected_color=PICKED, selected_hover_color=PICKED, unselected_hover_color=LINE,
             text_color="#ffffff" if not GLASS_LIGHT else "#101014", font=(FONT, 13), corner_radius=8))
         slider_row(g, "Clear", "Tinted", self.glass_tint, 0.0, 1.0, preview)
         footer(g)
