@@ -67,6 +67,8 @@ DEFAULTS = {
     "SAY_SIR": "true",
     "KEEP_RUNNING": "true",
     "START_HIDDEN": "true",
+    "GLASS": "false",
+    "GLASS_TINT": "0.5",
     "DUCK_ON_COMMAND": "true",
     "DUCK_FOR_TALK": "true",
     "DUCK_TALK_LEVEL": "30",
@@ -92,6 +94,90 @@ RED = "#ff453a"
 BLUE = "#0a84ff"
 GREY = "#48484a"
 FONT = "Segoe UI Variable Display"   # closest Windows match to Apple's SF Pro
+
+
+# ------------------------------------------------------------------ Liquid Glass look (optional)
+# Windows blurs whatever is behind the window and shows it wherever we paint pure black;
+# lighter colors are laid over it like panes of glass. The slider works like Apple's:
+# left is clear, right is tinted, and it changes live.
+GLASS_ON = False
+_glass_windows = []
+
+
+def use_glass_colors():
+    global GLASS_ON, CARD, CARD2, LINE, MUTED, GREY
+    GLASS_ON = True
+    CARD, CARD2, LINE, MUTED, GREY = "#232327", "#3a3a40", "#46464c", "#c2c2c8", "#6a6a70"
+
+
+def Card(parent):
+    """A rounded group. In glass mode it gets a bright rim, like light catching the edge."""
+    if GLASS_ON:
+        return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=20, border_width=1, border_color="#6c6c76")
+    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=14, border_width=0)
+
+
+def GlassWindow(parent):
+    w = ctk.CTkToplevel(parent, fg_color=BG)
+    add_glass_window(w)
+    return w
+
+
+def add_glass_window(w):
+    _glass_windows.append(w)
+    if GLASS_ON:
+        for ms in (10, 350):                    # again once the window has settled
+            w.after(ms, lambda: _paint_glass(w, _glass_level["on"], _glass_level["tint"]))
+
+
+_glass_level = {"on": False, "tint": 0.5}
+
+
+def set_glass(on, tint):
+    """Turn the blur on or off for every open window. tint: 0 = clear ... 1 = tinted."""
+    _glass_level.update(on=on, tint=max(0.0, min(1.0, tint)))
+    for w in list(_glass_windows):
+        try:
+            if w.winfo_exists():
+                _paint_glass(w, on, _glass_level["tint"])
+            else:
+                _glass_windows.remove(w)
+        except Exception:
+            pass
+
+
+def _paint_glass(w, on, tint):
+    if not sys.platform.startswith("win"):
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class Accent(ctypes.Structure):
+        _fields_ = [("state", ctypes.c_int), ("flags", ctypes.c_int),
+                    ("color", ctypes.c_uint), ("animation", ctypes.c_int)]
+
+    class Data(ctypes.Structure):
+        _fields_ = [("attribute", ctypes.c_int), ("data", ctypes.c_void_p), ("size", ctypes.c_size_t)]
+
+    u = ctypes.WinDLL("user32")
+    u.GetAncestor.restype = wintypes.HWND
+    u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    u.SetWindowCompositionAttribute.argtypes = [wintypes.HWND, ctypes.c_void_p]
+    hwnd = u.GetAncestor(w.winfo_id(), 2)
+    alpha = int(255 * (0.22 + 0.68 * tint))
+    accent = Accent(4 if on else 0, 2, (alpha << 24) | 0x140F0F if on else 0, 0)     # 4 = blurred acrylic
+    data = Data(19, ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p), ctypes.sizeof(accent))
+    u.SetWindowCompositionAttribute(hwnd, ctypes.byref(data))
+
+
+def windows_transparency_on():
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+            return bool(winreg.QueryValueEx(k, "EnableTransparency")[0])
+    except Exception:
+        return True
 
 
 # ------------------------------------------------------------------ settings file
@@ -268,6 +354,10 @@ class App:
         ctk.set_appearance_mode("dark")
         root.title(APP_NAME)
         root.configure(fg_color=BG)
+        if self.cfg.get("GLASS") == "true":
+            use_glass_colors()
+        self.apply_glass()
+        add_glass_window(root)
         root.geometry("430x760")
         root.minsize(400, 640)
         try:
@@ -320,7 +410,7 @@ class App:
         # last command card
         ctk.CTkLabel(r, text="LAST COMMAND", font=(FONT, 11), text_color=MUTED,
                      anchor="w").pack(anchor="w", padx=40, pady=(22, 4))
-        card = ctk.CTkFrame(r, fg_color=CARD, corner_radius=14, border_width=0)
+        card = Card(r)
         card.pack(fill="x", padx=24)
         ctk.CTkFrame(card, fg_color="transparent", height=10).pack()
         self.heard = ctk.CTkLabel(card, text="Nothing yet", font=(FONT, 17, "bold"), text_color=FG,
@@ -661,7 +751,7 @@ class App:
         self.onboard = Onboarding(self)
 
     def open_commands(self):
-        win = ctk.CTkToplevel(self.root, fg_color=BG)
+        win = GlassWindow(self.root)
         win.title("Commands")
         win.geometry("430x700")
         win.after(200, win.lift)
@@ -702,7 +792,7 @@ class App:
         for header, rows in groups:
             ctk.CTkLabel(body, text=header, font=(FONT, 11), text_color=MUTED,
                          anchor="w").pack(anchor="w", padx=30, pady=(16, 4))
-            g = ctk.CTkFrame(body, fg_color=CARD, corner_radius=14)
+            g = Card(body)
             g.pack(fill="x", padx=14)
             for i, (title, examples) in enumerate(rows):
                 if i:
@@ -714,6 +804,13 @@ class App:
 
     def open_settings(self):
         SettingsWindow(self)
+
+    def apply_glass(self):
+        try:
+            tint = float(self.cfg.get("GLASS_TINT", "0.5"))
+        except ValueError:
+            tint = 0.5
+        set_glass(self.cfg.get("GLASS") == "true", tint)
 
     # ---------------------------------------------------------- typed commands + keybinds
     def _typed(self):
@@ -937,7 +1034,7 @@ class KeybindsWindow:
         self.app = app
         self.capture = None        # (mods, vk, label) while recording
         self.held = 0
-        w = self.win = ctk.CTkToplevel(app.root, fg_color=BG)
+        w = self.win = GlassWindow(app.root)
         w.title("Keybinds")
         w.geometry("430x700")
         w.after(200, w.lift)
@@ -960,7 +1057,7 @@ class KeybindsWindow:
         items = read_keybinds()
         ctk.CTkLabel(b, text="YOUR KEYBINDS", font=(FONT, 11), text_color=MUTED,
                      anchor="w").pack(anchor="w", padx=30, pady=(14, 4))
-        g = ctk.CTkFrame(b, fg_color=CARD, corner_radius=14)
+        g = Card(b)
         g.pack(fill="x", padx=14)
         if not items:
             ctk.CTkLabel(g, text="None yet. Make one below.", font=(FONT, 14), text_color=MUTED,
@@ -982,7 +1079,7 @@ class KeybindsWindow:
 
         ctk.CTkLabel(b, text="NEW KEYBIND", font=(FONT, 11), text_color=MUTED,
                      anchor="w").pack(anchor="w", padx=30, pady=(22, 4))
-        g = ctk.CTkFrame(b, fg_color=CARD, corner_radius=14)
+        g = Card(b)
         g.pack(fill="x", padx=14)
         row = ctk.CTkFrame(g, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=(12, 4))
@@ -1063,7 +1160,7 @@ class CustomCommandsWindow:
 
     def __init__(self, app):
         self.app = app
-        w = self.win = ctk.CTkToplevel(app.root, fg_color=BG)
+        w = self.win = GlassWindow(app.root)
         w.title("Custom Commands")
         w.geometry("430x760")
         w.after(200, w.lift)
@@ -1084,7 +1181,7 @@ class CustomCommandsWindow:
 
         ctk.CTkLabel(b, text="YOUR COMMANDS", font=(FONT, 11), text_color=MUTED,
                      anchor="w").pack(anchor="w", padx=30, pady=(14, 4))
-        g = ctk.CTkFrame(b, fg_color=CARD, corner_radius=14)
+        g = Card(b)
         g.pack(fill="x", padx=14)
         if not items:
             ctk.CTkLabel(g, text="None yet. Make one below.", font=(FONT, 14), text_color=MUTED,
@@ -1112,7 +1209,7 @@ class CustomCommandsWindow:
         # new command form
         ctk.CTkLabel(b, text="NEW COMMAND", font=(FONT, 11), text_color=MUTED,
                      anchor="w").pack(anchor="w", padx=30, pady=(22, 4))
-        g = ctk.CTkFrame(b, fg_color=CARD, corner_radius=14)
+        g = Card(b)
         g.pack(fill="x", padx=14)
         entry = dict(fg_color=CARD2, border_width=0, corner_radius=8, height=36, font=(FONT, 13),
                      text_color=FG, placeholder_text_color=MUTED)
@@ -1187,7 +1284,7 @@ class Onboarding:
 
     def __init__(self, app):
         self.app = app
-        w = self.win = ctk.CTkToplevel(app.root, fg_color=BG)
+        w = self.win = GlassWindow(app.root)
         w.title("Set up Spotify Voice")
         w.geometry("430x660")
         w.resizable(False, False)
@@ -1217,7 +1314,7 @@ class Onboarding:
                      justify="left", wraplength=370).pack(anchor="w", pady=(6, 18))
 
     def _list(self, rows):
-        g = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14)
+        g = Card(self.body)
         g.pack(fill="x")
         for i, (icon, title, text) in enumerate(rows):
             if i:
@@ -1247,7 +1344,7 @@ class Onboarding:
         elif n == 1:
             self._title("Connect your Spotify", "Spotify needs a free key so the app can control "
                                                 "your account. It takes about two minutes.")
-            steps = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14)
+            steps = Card(self.body)
             steps.pack(fill="x")
             def step(num, text, widget=None):
                 f = ctk.CTkFrame(steps, fg_color="transparent")
@@ -1291,7 +1388,7 @@ class Onboarding:
         else:
             self._title("Try it out", f'Wait until it says Listening, then say "{self.app.wake_name}, skip". '
                                       "Change the wake word any time in Settings.")
-            card = ctk.CTkFrame(self.body, fg_color=CARD, corner_radius=14)
+            card = Card(self.body)
             card.pack(fill="x")
             self.live = ctk.CTkLabel(card, text="Getting ready…", font=(FONT, 17, "bold"),
                                      text_color=FG, anchor="w")
@@ -1374,7 +1471,7 @@ class SettingsWindow:
     def __init__(self, app):
         self.app = app
         cfg = app.cfg
-        w = self.win = ctk.CTkToplevel(app.root, fg_color=BG)
+        w = self.win = GlassWindow(app.root)
         w.title("Settings")
         w.geometry("430x760")
         w.after(200, w.lift)
@@ -1395,7 +1492,7 @@ class SettingsWindow:
         def group(header, footer=None):
             ctk.CTkLabel(body, text=header, font=(FONT, 11), text_color=MUTED,
                          anchor="w").pack(anchor="w", padx=30, pady=(18, 4))
-            g = ctk.CTkFrame(body, fg_color=CARD, corner_radius=14)
+            g = Card(body)
             g.pack(fill="x", padx=14)
             g._rows = 0
             g._footer = footer
@@ -1417,7 +1514,7 @@ class SettingsWindow:
                 make(f).pack(side="right")
             return f
 
-        def slider_row(g, left, right, var, lo, hi):
+        def slider_row(g, left, right, var, lo, hi, command=None):
             if g._rows:
                 tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
             g._rows += 1
@@ -1425,8 +1522,22 @@ class SettingsWindow:
             f.pack(fill="x", padx=16, pady=10)
             ctk.CTkLabel(f, text=left, font=(FONT, 12), text_color=MUTED).pack(side="left")
             ctk.CTkLabel(f, text=right, font=(FONT, 12), text_color=MUTED).pack(side="right")
-            ctk.CTkSlider(f, from_=lo, to=hi, variable=var, **slider).pack(side="left", fill="x",
+            ctk.CTkSlider(f, from_=lo, to=hi, variable=var, command=command, **slider).pack(side="left", fill="x",
                                                                             expand=True, padx=10)
+
+        # look
+        g = group("LOOK", "See-through, blurred windows. Drag left for clearer glass, right for more tint."
+                  if windows_transparency_on() else
+                  "Windows has its own transparency turned off, so the glass will look solid. Turn on "
+                  "Transparency effects in Windows Settings, under Personalization, then Colors.")
+        self.glass = ctk.BooleanVar(value=cfg.get("GLASS") == "true")
+        self.glass_tint = ctk.DoubleVar(value=float(cfg.get("GLASS_TINT", "0.5")))
+        preview = lambda *_: set_glass(self.glass.get(), self.glass_tint.get())
+        row(g, "Liquid Glass", lambda f: ctk.CTkSwitch(f, variable=self.glass, command=preview, **switch))
+        slider_row(g, "Clear", "Tinted", self.glass_tint, 0.0, 1.0, preview)
+        footer(g)
+        # closing without saving puts the old look back
+        w.bind("<Destroy>", lambda e: e.widget is w and app.apply_glass())
 
         # wake word
         g = group("WAKE WORD", "Use Hey Jarvis, or type your own (like \"hey buddy\"). Hey Jarvis is "
@@ -1609,6 +1720,8 @@ class SettingsWindow:
         cfg["SAY_SIR"] = "true" if self.sir.get() else "false"
         cfg["KEEP_RUNNING"] = "true" if self.keep.get() else "false"
         cfg["START_HIDDEN"] = "true" if self.hidden.get() else "false"
+        cfg["GLASS"] = "true" if self.glass.get() else "false"
+        cfg["GLASS_TINT"] = f"{self.glass_tint.get():.2f}"
         cfg["DUCK_ON_COMMAND"] = "true" if self.duck_cmd.get() else "false"
         cfg["DUCK_FOR_TALK"] = "true" if self.duck.get() else "false"
         cfg["DUCK_TALK_LEVEL"] = self.duck_amounts.get(self.duck_amount.get(), "30")
