@@ -1100,6 +1100,21 @@ def _current_item(spot):
     return (pb or {}).get("item"), pb or {}
 
 
+on_now_playing = None            # the app sets this to show a little card with the song
+
+
+def _show_card(item, playing):
+    if not on_now_playing:
+        return
+    try:
+        images = (item.get("album") or {}).get("images") or item.get("images") or []
+        art = min(images, key=lambda i: abs((i.get("width") or 640) - 300))["url"] if images else ""
+        who = ", ".join(a["name"] for a in item.get("artists") or []) or (item.get("show") or {}).get("name") or ""
+        on_now_playing(item["name"], who, art, playing)
+    except Exception as e:
+        log(f"Couldn't show the song card ({e.__class__.__name__})")
+
+
 def now_playing(spot):
     """Always answered out loud, even with Talk back off: you asked, probably from inside a game."""
     item, pb = _current_item(spot)
@@ -1108,6 +1123,7 @@ def now_playing(spot):
         return
     who = [a["name"] for a in item.get("artists") or []] or [(item.get("show") or {}).get("name") or ""]
     log(f"Now playing: {item['name']} \u2014 {', '.join(who)}")
+    _show_card(item, bool(pb.get("is_playing")))
     lead = "This is" if pb.get("is_playing") else "Paused on"
     speak(f"{lead} {_spoken_title(item['name'])}" + (f", by {_join_names(who)}." if who[0] else "."),
           quiet_log=True, force=True)
@@ -1127,6 +1143,45 @@ def save_current(spot):
         pass                                                 # can't check: saving again does no harm
     spot.sp.current_user_saved_tracks_add([item["uri"]])
     speak(f"Saved {title} to your Liked Songs.")
+
+
+ADD_TO = re.compile(rf"(?:add|save|put|throw|drop|stick) (?:this|that|it|the)(?: {_SONG})? (?:to|in|into|on|onto) "
+                    r"(?:my |the |a )?(.+?)(?: playlist)?")
+
+
+def add_to_playlist(spot, name):
+    """'add this to my gaming playlist'"""
+    item, _ = _current_item(spot)
+    if not item or not (item.get("uri") or "").startswith("spotify:track:"):
+        speak("There's no song playing to add.")
+        return
+    mine = [p for p in spot.my_playlists()
+            if (p.get("owner") or {}).get("id") == spot.user_id or p.get("collaborative")]
+    names = [p["name"].lower() for p in mine]
+    name = name.lower().strip()
+    pl = next((p for p, n in zip(mine, names) if n == name), None)
+    if not pl:                                      # closest name; a wrong guess would mess up a playlist
+        part = [p for p, n in zip(mine, names) if re.search(rf"\b{re.escape(name)}\b", n)]
+        close = difflib.get_close_matches(name, names, n=1, cutoff=0.75)
+        pl = min(part, key=lambda p: len(p["name"])) if part else (mine[names.index(close[0])] if close else None)
+    if not pl:
+        log(f"No playlist of yours is called \"{name}\"")
+        speak(f"I couldn't find a playlist of yours called {name}.")
+        return
+    title = _spoken_title(item["name"])
+    try:
+        page, seen = spot.sp._get(f"playlists/{pl['id']}/items", limit=50), 0
+        while page and seen < 500:
+            for row in page.get("items") or []:
+                if ((row.get("item") or row.get("track") or {}).get("uri")) == item["uri"]:
+                    speak(f"{title} is already in {pl['name']}.")
+                    return
+            seen += 50
+            page = spot.sp.next(page) if page.get("next") else None
+    except Exception:
+        pass                                        # couldn't check for a double: add it anyway
+    spot.sp._post(f"playlists/{pl['id']}/items", payload={"uris": [item["uri"]]})
+    speak(f"Added {title} to {pl['name']}.")
 
 
 def handle(cmd, spot, ducked_from, depth=0):
@@ -1156,6 +1211,11 @@ def handle(cmd, spot, ducked_from, depth=0):
         return False
     if SAVE_THIS.fullmatch(c):
         save_current(spot)
+        return False
+
+    m = ADD_TO.fullmatch(c)
+    if m and m.group(1) not in ("queue", "line") and not m.group(1).startswith("repeat"):
+        add_to_playlist(spot, m.group(1))
         return False
 
     # --- volume by numbers / percent

@@ -67,8 +67,11 @@ DEFAULTS = {
     "SAY_SIR": "true",
     "KEEP_RUNNING": "true",
     "START_HIDDEN": "true",
+    "SONG_CARD": "true",
+    "APP_MUSIC": "true",
     "GLASS": "false",
     "GLASS_TINT": "0.5",
+    "GLASS_STYLE": "dark",
     "DUCK_ON_COMMAND": "true",
     "DUCK_FOR_TALK": "true",
     "DUCK_TALK_LEVEL": "30",
@@ -101,22 +104,34 @@ FONT = "Segoe UI Variable Display"   # closest Windows match to Apple's SF Pro
 # lighter colors are laid over it like panes of glass. The slider works like Apple's:
 # left is clear, right is tinted, and it changes live.
 GLASS_ON = False
+GLASS_LIGHT = False
 GLASS_STATE = 4                 # Windows' blurred acrylic
 RIM = 0                         # keeps divider lines off a glass card's bright edge
 _glass_windows = []
 
 
-def use_glass_colors():
-    global GLASS_ON, CARD, CARD2, LINE, MUTED, GREY, RIM, BLUE, RED
-    GLASS_ON, RIM = True, 1
-    CARD, CARD2, LINE, MUTED, GREY = "#232327", "#3a3a40", "#46464c", "#d0d0d6", "#6a6a70"
-    BLUE, RED = "#6cbcff", "#ff7a72"            # colors wash out over glass, so lift them a little
+def use_glass_colors(light=False):
+    global GLASS_ON, GLASS_LIGHT, RIM, RIM_COLOR, BG, FG, CARD, CARD2, LINE, MUTED, GREY, BLUE, RED, GREEN, GREEN_DK, AMBER
+    GLASS_ON, GLASS_LIGHT, RIM = True, light, 1
+    if light:
+        # Dark text can't be drawn over see-through black, so light glass works the other way round:
+        # everything is solid except this one background color, which Windows cuts out.
+        BG, FG, CARD, CARD2, LINE = "#eeeef3", "#101014", "#ffffff", "#e9e9ee", "#dcdce2"
+        MUTED, GREY, RIM_COLOR = "#4c4c54", "#c9c9d0", "#d3d3db"
+        BLUE, RED, GREEN, GREEN_DK, AMBER = "#0066e0", "#d3261c", "#1f9e46", "#1a873b", "#b86200"
+        ctk.set_appearance_mode("light")
+    else:
+        CARD, CARD2, LINE, MUTED, GREY = "#232327", "#3a3a40", "#46464c", "#d0d0d6", "#6a6a70"
+        BLUE, RED = "#6cbcff", "#ff7a72"            # colors wash out over glass, so lift them a little
+
+
+RIM_COLOR = "#6c6c76"
 
 
 def Card(parent):
     """A rounded group. In glass mode it gets a bright rim, like light catching the edge."""
     if GLASS_ON:
-        return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=20, border_width=1, border_color="#6c6c76")
+        return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=20, border_width=1, border_color=RIM_COLOR)
     return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=14, border_width=0)
 
 
@@ -169,15 +184,64 @@ def _paint_glass(w, on, tint):
     class Data(ctypes.Structure):
         _fields_ = [("attribute", ctypes.c_int), ("data", ctypes.c_void_p), ("size", ctypes.c_size_t)]
 
+    if GLASS_LIGHT:
+        w.attributes("-transparentcolor", BG if on else "")
+        _catch_clicks(w, on)
     u = ctypes.WinDLL("user32")
     u.GetAncestor.restype = wintypes.HWND
     u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     u.SetWindowCompositionAttribute.argtypes = [wintypes.HWND, ctypes.c_void_p]
     hwnd = u.GetAncestor(w.winfo_id(), 2)
     alpha = int(255 * (0.42 + 0.48 * tint))            # never so clear that the text gets lost
-    accent = Accent(GLASS_STATE if on else 0, 2, (alpha << 24) | 0x140F0F if on else 0, 0)
+    accent = Accent(GLASS_STATE if on else 0, 2, (alpha << 24) | (0xFAF5F5 if GLASS_LIGHT else 0x140F0F) if on else 0, 0)
     data = Data(19, ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p), ctypes.sizeof(accent))
     u.SetWindowCompositionAttribute(hwnd, ctypes.byref(data))
+
+
+def _catch_clicks(w, on):
+    """Clicks fall straight through a cut-out color to whatever is behind the window. An invisible
+    sheet right underneath catches them, and passes scrolling on."""
+    sheet = getattr(w, "_sheet", None)
+    if not on:
+        if sheet:
+            sheet.withdraw()
+        return
+    if sheet:
+        return
+    sheet = w._sheet = tk.Toplevel(w, bg="#808080")
+    sheet.withdraw()
+    sheet.overrideredirect(True)
+    sheet.attributes("-alpha", 0.01)
+
+    def follow(e=None):
+        if e is not None and e.widget is not w:
+            return
+        if not w.winfo_exists() or w.state() not in ("normal", "zoomed") or not _glass_level["on"]:
+            sheet.withdraw()
+            return
+        sheet.geometry(f"{w.winfo_width()}x{w.winfo_height()}+{w.winfo_rootx()}+{w.winfo_rooty()}")
+        if sheet.state() != "normal":
+            sheet.deiconify()
+        sheet.attributes("-topmost", bool(w.attributes("-topmost")))
+        sheet.lower(w)
+
+    def wheel(e):
+        def find(c):
+            for k in c.winfo_children():
+                if isinstance(k, ctk.CTkScrollableFrame):
+                    return k
+                r = find(k) if not isinstance(k, tk.Toplevel) else None
+                if r:
+                    return r
+        f = find(w)
+        if f and f._parent_canvas.yview() != (0.0, 1.0):
+            f._parent_canvas.yview("scroll", -int(e.delta / 6), "units")
+
+    sheet.bind("<Button-1>", lambda e: (w.lift(), w.focus_force()))
+    sheet.bind("<MouseWheel>", wheel)
+    for ev in ("<Configure>", "<Map>", "<Unmap>", "<FocusIn>"):
+        w.bind(ev, follow, add="+")
+    follow()
 
 
 def windows_transparency_on():
@@ -303,12 +367,16 @@ class Orb:
         # soft glow: many faint circles, brightest in the middle
         glow = 40 + (18 * pulse if active else 6)
         steps = 18
+        if GLASS_LIGHT:
+            r = 54 + (8 * pulse if active else 2)
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=self._mix("#ffffff", color, 0.55), width=3)
+            steps = 0
         for i in range(steps, 0, -1):
             f = i / steps
             r = 50 + glow * f
             c.create_oval(cx - r, cy - r, cx + r, cy + r, outline="",
                           fill=self._mix(BG, color, (1 - f) ** 2.2 * (0.55 if active else 0.3)))
-        if self.state == "hearing":                       # second hue swirling, Siri style
+        if self.state == "hearing" and not GLASS_LIGHT:   # second hue swirling, Siri style
             ox, oy = 10 * math.cos(self.t * 5), 10 * math.sin(self.t * 5)
             for i in range(10, 0, -1):
                 r = 30 + 34 * i / 10
@@ -365,7 +433,8 @@ class App:
         root.title(APP_NAME)
         root.configure(fg_color=BG)
         if self.cfg.get("GLASS") == "true":
-            use_glass_colors()
+            use_glass_colors(self.cfg.get("GLASS_STYLE") == "light")
+            root.configure(fg_color=BG)
         self.apply_glass()
         add_glass_window(root)
         root.geometry("430x760")
@@ -384,6 +453,9 @@ class App:
         root.after(4000, self.check_updates)
         root.after(500, self._watch_show_request)
         root.after(1500, self._start_ducker)
+        self.app_watch = AppWatcher(lambda name, music: self.q.put(f"__APP_OPENED__{name}|{music}"))
+        if self.cfg.get("APP_MUSIC", "true") == "true":
+            threading.Thread(target=self.app_watch.run, daemon=True).start()
 
         self.start_hidden = ("--minimized" in sys.argv and self.cfg.get("START_HIDDEN", "true") == "true"
                              and not self.first_run and self._has_key())
@@ -515,6 +587,16 @@ class App:
             return
         if line.startswith("__UPDATE_READY__"):
             self._run_installer(line[len("__UPDATE_READY__"):])
+            return
+        if line.startswith("__APP_OPENED__"):
+            name, music = line[len("__APP_OPENED__"):].split("|", 1)
+            self._append(time.strftime("[%H:%M:%S] ") + f"{name} opened: playing {music}")
+            if self.running and self.engine:
+                self.engine.submit(music if re.match(r"(play|shuffle|put on)\b", music, re.I) else "play " + music)
+            return
+        if line.startswith("__SONG__"):
+            import json
+            SongCard.show(self.root, *json.loads(line[len("__SONG__"):]))
             return
         if line.startswith("__UPDATE_PROGRESS__"):
             self.update_bar.configure(text=f"Downloading update… {line[len('__UPDATE_PROGRESS__'):]}%")
@@ -684,6 +766,11 @@ class App:
             def gui_log(msg):
                 self.q.put(time.strftime("[%H:%M:%S] ") + str(msg))
             sv.log = gui_log
+
+            def card(title, artists, art, playing):
+                import json
+                self.q.put("__SONG__" + json.dumps([title, artists, art, playing]))
+            sv.on_now_playing = card if self.cfg.get("SONG_CARD", "true") == "true" else None
         return self.engine
 
     def start(self):
@@ -790,7 +877,7 @@ class App:
                            ("Your mix", "make me a playlist · make a playlist of my top songs"),
                            ("Name it", "add “called [name]”")]),
             ("OTHER", [("What's playing", "what's playing? · what song is this? (always answers out loud)"),
-                       ("Save it", "save this · like this song"), ("Queue", "queue [song]")]),
+                       ("Save it", "save this · add this to my [name] playlist"), ("Queue", "queue [song]")]),
         ]
         mine = read_custom()
         if mine:
@@ -1165,6 +1252,309 @@ class KeybindsWindow:
         self.render()
 
 
+# ------------------------------------------------------------------ the "what's playing" card
+class SongCard:
+    """A small card in the top right corner: cover, title, artist. Fades out by itself."""
+    current = None
+    W, H, STAY = 340, 92, 5000
+
+    @classmethod
+    def show(cls, root, title, artists, art, playing):
+        if cls.current:
+            cls.current.close()
+        cls.current = cls(root, title, artists, art, playing)
+
+    def __init__(self, root, title, artists, art, playing):
+        w = self.w = tk.Toplevel(root, bg="#1c1c1e")
+        w.withdraw()
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        w.attributes("-alpha", 0.0)
+        self.scale = ctk.ScalingTracker.get_window_scaling(root)
+        px = lambda v: int(v * self.scale)
+        W, H = px(self.W), px(self.H)
+        w.geometry(f"{W}x{H}+{w.winfo_screenwidth() - W - px(20)}+{px(20)}")
+        self.cover = tk.Label(w, bg="#2c2c2e", bd=0)
+        self.cover.place(x=px(12), y=px(12), width=px(68), height=px(68))
+        cut = lambda t, n: t if len(t) <= n else t[:n - 1].rstrip() + "\u2026"
+        for text, y, size, weight, color in ((cut(title, 30), 16, 15, "bold", "#ffffff"),
+                                             (cut(artists, 36), 40, 13, "normal", "#c2c2c8"),
+                                             ("Now playing" if playing else "Paused", 62, 11, "normal", "#30d158")):
+            tk.Label(w, text=text, bg="#1c1c1e", fg=color, font=(FONT, -px(size), weight), anchor="w",
+                     bd=0, pady=0).place(x=px(94), y=px(y), width=W - px(106), height=px(20))
+        self.alive = True
+        self._no_focus()
+        self._fade(0.0, 0.97, lambda: w.after(self.STAY, lambda: self.alive and self._fade(0.97, 0.0, self.close)))
+        if art:
+            threading.Thread(target=self._load, args=(art, px(68)), daemon=True).start()
+            self._wait_cover()
+
+    def _no_focus(self):
+        """Shown without taking the keyboard or mouse away from a game."""
+        if not sys.platform.startswith("win"):
+            self.w.deiconify()
+            self.w.lift()
+            return
+        import ctypes
+        from ctypes import wintypes
+        self.w.update_idletasks()
+        u = ctypes.WinDLL("user32")
+        u.GetAncestor.restype = wintypes.HWND
+        u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        h = u.GetAncestor(self.w.winfo_id(), 2)
+        # no activation, not in the taskbar, clicks go through
+        u.SetWindowLongW(h, -20, u.GetWindowLongW(h, -20) | 0x08000000 | 0x80 | 0x20 | 0x80000)
+        try:
+            rounded = ctypes.c_int(2)
+            ctypes.WinDLL("dwmapi").DwmSetWindowAttribute(wintypes.HWND(h), 33, ctypes.byref(rounded), 4)
+        except Exception:
+            pass
+        before = u.GetForegroundWindow
+        before.restype = wintypes.HWND
+        was = before()
+        self.w.deiconify()
+        self.w.update_idletasks()
+        if was and before() != was:
+            u.SetForegroundWindow.argtypes = [wintypes.HWND]
+            u.SetForegroundWindow(was)
+
+    def _load(self, url, size):
+        try:
+            import io
+            import requests
+            from PIL import Image
+            r = requests.get(url, timeout=6)
+            r.raise_for_status()
+            self.image = Image.open(io.BytesIO(r.content)).convert("RGB").resize((size, size), Image.LANCZOS)
+        except Exception:
+            self.image = None
+
+    def _wait_cover(self, tries=0):
+        if not self.alive or tries > 60:
+            return
+        if not hasattr(self, "image"):
+            self.w.after(100, lambda: self._wait_cover(tries + 1))
+        elif self.image:
+            from PIL import ImageTk
+            self.photo = ImageTk.PhotoImage(self.image, master=self.w)
+            self.cover.configure(image=self.photo)
+
+    def _fade(self, a, b, done, step=0):
+        if not self.alive:
+            return
+        self.w.attributes("-alpha", a + (b - a) * step / 10)
+        if step < 10:
+            self.w.after(25, lambda: self._fade(a, b, done, step + 1))
+        else:
+            done()
+
+    def close(self):
+        if self.alive:
+            self.alive = False
+            self.w.destroy()
+            if SongCard.current is self:
+                SongCard.current = None
+
+
+# ------------------------------------------------------------------ music when an app opens
+APP_MUSIC_PATH = os.path.join(DATA_DIR, "app_music.json")
+
+
+def read_app_music():
+    import json
+    try:
+        with open(APP_MUSIC_PATH, encoding="utf-8") as f:
+            return [d for d in json.load(f) if isinstance(d, dict) and d.get("exe") and d.get("music")]
+    except Exception:
+        return []
+
+
+def write_app_music(items):
+    import json
+    with open(APP_MUSIC_PATH, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2)
+
+
+def running_programs():
+    import psutil
+    names = set()
+    for p in psutil.process_iter(["name"]):
+        n = (p.info.get("name") or "").lower()
+        if n:
+            names.add(n)
+    return names
+
+
+class AppWatcher:
+    """Notices when one of the chosen apps opens. Apps that were already open don't count."""
+    EVERY = 3
+    GONE = 15          # closed this long before opening again counts as a new launch
+
+    def __init__(self, on_open, programs=running_programs, rules=None, clock=time.monotonic):
+        self.on_open, self.programs, self.rules, self.clock = on_open, programs, rules or read_app_music, clock
+        self.last_seen = None
+
+    def step(self):
+        now, open_now = self.clock(), self.programs()
+        first = self.last_seen is None
+        if first:
+            self.last_seen = {}
+        for r in self.rules():
+            exe = r["exe"].lower()
+            if exe in open_now and not first and now - self.last_seen.get(exe, -1e9) > self.GONE:
+                self.on_open(r.get("name") or r["exe"], r["music"])
+        for n in open_now:
+            self.last_seen[n] = now
+
+    def run(self):
+        while True:
+            try:
+                self.step()
+            except Exception:
+                pass
+            time.sleep(self.EVERY)
+
+
+def open_apps():
+    """[(window title or app name, exe name)] for programs with a window open right now."""
+    if not sys.platform.startswith("win"):
+        return []
+    import ctypes
+    import psutil
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32")
+    found = {}
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(h, _):
+        try:
+            if u.IsWindowVisible(wintypes.HWND(h)) and u.GetWindowTextLengthW(wintypes.HWND(h)):
+                pid = wintypes.DWORD()
+                u.GetWindowThreadProcessId(wintypes.HWND(h), ctypes.byref(pid))
+                exe = psutil.Process(pid.value).name()
+                if exe.lower() not in ("explorer.exe", "textinputhost.exe", "applicationframehost.exe",
+                                       "systemsettings.exe", "spotify voice.exe", "spotify.exe"):
+                    found.setdefault(exe.lower(), exe)
+        except Exception:
+            pass
+        return True
+    u.EnumWindows(each, 0)
+    return sorted(found.values(), key=str.lower)
+
+
+def app_label(exe):
+    name = re.sub(r"\.exe$", "", exe, flags=re.I)
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)           # RocketLeague -> Rocket League
+
+
+class AppMusicWindow:
+    """Open an app, get its music: 'when Rocket League opens, play the album Octane'."""
+
+    def __init__(self, app):
+        self.app, self.exe = app, None
+        w = self.win = GlassWindow(app.root)
+        w.title("Music for Apps")
+        w.geometry("430x700")
+        w.after(200, w.lift)
+        ctk.CTkLabel(w, text="Music for Apps", font=(FONT, 30, "bold"), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=24, pady=(26, 0))
+        ctk.CTkLabel(w, text="Pick an app and what to play when it opens. Changes work right away.",
+                     font=(FONT, 13), text_color=MUTED, anchor="w", wraplength=380,
+                     justify="left").pack(anchor="w", padx=24, pady=(0, 4))
+        self.body = ctk.CTkScrollableFrame(w, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=10, pady=(0, 14))
+        self.render()
+
+    def render(self):
+        for c in self.body.winfo_children():
+            c.destroy()
+        b, items = self.body, read_app_music()
+        ctk.CTkLabel(b, text="YOUR APPS", font=(FONT, 11), text_color=MUTED,
+                     anchor="w").pack(anchor="w", padx=30, pady=(14, 4))
+        g = Card(b)
+        g.pack(fill="x", padx=14)
+        if not items:
+            ctk.CTkLabel(g, text="None yet. Add one below.", font=(FONT, 14), text_color=MUTED,
+                         anchor="w").pack(anchor="w", padx=16, pady=14)
+        for i, item in enumerate(items):
+            if i:
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
+            f = ctk.CTkFrame(g, fg_color="transparent")
+            f.pack(fill="x", padx=16, pady=9)
+            t = ctk.CTkFrame(f, fg_color="transparent")
+            t.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(t, text=item.get("name") or item["exe"], font=(FONT, 15, "bold"), text_color=FG,
+                         anchor="w").pack(anchor="w")
+            ctk.CTkLabel(t, text=f"Plays {item['music']}", font=(FONT, 12), text_color=MUTED, anchor="w",
+                         wraplength=260, justify="left").pack(anchor="w")
+            d = ctk.CTkLabel(f, text="Delete", font=(FONT, 14), text_color=RED, cursor="hand2")
+            d.pack(side="right")
+            d.bind("<Button-1>", lambda e, idx=i: self.delete(idx))
+
+        ctk.CTkLabel(b, text="ADD AN APP", font=(FONT, 11), text_color=MUTED,
+                     anchor="w").pack(anchor="w", padx=30, pady=(22, 4))
+        g = Card(b)
+        g.pack(fill="x", padx=14)
+        r = ctk.CTkFrame(g, fg_color="transparent")
+        r.pack(fill="x", padx=16, pady=(12, 4))
+        ctk.CTkLabel(r, text="When I open", font=(FONT, 15), text_color=FG).pack(side="left")
+        self.choices = {app_label(e): e for e in open_apps()}
+        self.pick = ctk.StringVar(value="Choose an app")
+        ctk.CTkOptionMenu(r, variable=self.pick, values=list(self.choices) + ["Browse…"], width=190,
+                          dynamic_resizing=False, command=self._picked, fg_color=CARD2, button_color=CARD2,
+                          button_hover_color=LINE, text_color=FG, dropdown_fg_color=CARD2,
+                          dropdown_hover_color=LINE, corner_radius=8, font=(FONT, 13),
+                          dropdown_font=(FONT, 13), height=32).pack(side="right")
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM), pady=(8, 0))
+        ctk.CTkLabel(g, text="Play", font=(FONT, 15), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=16, pady=(10, 4))
+        self.music = ctk.CTkEntry(g, placeholder_text="e.g. the album Octane by Don Toliver", fg_color=CARD2,
+                                  border_width=0, corner_radius=8, height=36, font=(FONT, 13), text_color=FG,
+                                  placeholder_text_color=MUTED)
+        self.music.pack(fill="x", padx=16, pady=(0, 14))
+        self.msg = ctk.CTkLabel(b, text="", font=(FONT, 13), text_color=AMBER, wraplength=360, justify="left")
+        self.msg.pack(anchor="w", padx=30, pady=(8, 0))
+        ctk.CTkButton(b, text="Add app", height=46, corner_radius=14, font=(FONT, 15, "bold"),
+                      fg_color=GREEN, hover_color=GREEN_DK, text_color="#ffffff",
+                      command=self.add).pack(fill="x", padx=14, pady=(8, 10))
+        ctk.CTkLabel(b, text="Tip: the list shows apps that are open right now, so open your game first. "
+                             "Albums, playlists, artists and \u201cmy gym playlist on shuffle\u201d all work.",
+                     font=(FONT, 12), text_color=MUTED, wraplength=340, justify="left").pack(anchor="w", padx=30)
+
+    def _picked(self, label):
+        if label in self.choices:
+            self.exe = self.choices[label]
+            return
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(parent=self.win, title="Pick the app",
+                                          filetypes=[("Apps", "*.exe")])
+        self.exe = os.path.basename(path) if path else None
+        self.pick.set(app_label(self.exe) if self.exe else "Choose an app")
+
+    def add(self):
+        music = re.sub(r"\s+", " ", self.music.get().replace("|", " ")).strip()
+        if not self.exe:
+            self.msg.configure(text="Choose an app first.")
+        elif not music:
+            self.msg.configure(text="Type what it should play.")
+        else:
+            items = [i for i in read_app_music() if i["exe"].lower() != self.exe.lower()]
+            items.append({"exe": self.exe, "name": app_label(self.exe), "music": music})
+            write_app_music(items)
+            self.exe = None
+            self.render()
+
+    def delete(self, idx):
+        items = read_app_music()
+        if 0 <= idx < len(items):
+            items.pop(idx)
+            write_app_music(items)
+        self.render()
+
+
 class CustomCommandsWindow:
     """Make your own voice commands: 'when I say X, do Y'."""
 
@@ -1536,7 +1926,8 @@ class SettingsWindow:
                                                                             expand=True, padx=10)
 
         # look
-        g = group("LOOK", "See-through, blurred windows. Drag left for clearer glass, right for more tint."
+        g = group("LOOK", "See-through, blurred windows. Drag left for clearer glass, right for more tint. "
+                          "Dark or light changes when you save."
                   if windows_transparency_on() else
                   "Windows has its own transparency turned off, so the glass will look solid. Turn on "
                   "Transparency effects in Windows Settings, under Personalization, then Colors.")
@@ -1544,6 +1935,11 @@ class SettingsWindow:
         self.glass_tint = ctk.DoubleVar(value=float(cfg.get("GLASS_TINT", "0.5")))
         preview = lambda *_: set_glass(self.glass.get(), self.glass_tint.get())
         row(g, "Liquid Glass", lambda f: ctk.CTkSwitch(f, variable=self.glass, command=preview, **switch))
+        self.glass_style = ctk.StringVar(value="Light" if cfg.get("GLASS_STYLE") == "light" else "Dark")
+        row(g, "Glass color", lambda f: ctk.CTkSegmentedButton(
+            f, values=["Dark", "Light"], variable=self.glass_style, fg_color=CARD2, unselected_color=CARD2,
+            selected_color=BLUE, selected_hover_color=BLUE, unselected_hover_color=LINE,
+            text_color="#ffffff" if not GLASS_LIGHT else "#101014", font=(FONT, 13), corner_radius=8))
         slider_row(g, "Clear", "Tinted", self.glass_tint, 0.0, 1.0, preview)
         footer(g)
         # closing without saving puts the old look back
@@ -1644,6 +2040,20 @@ class SettingsWindow:
         for wdg in (kr, karrow) + tuple(kr.winfo_children()):
             wdg.bind("<Button-1>", lambda e: KeybindsWindow(app))
 
+        # extras
+        g = group("EXTRAS", "The song card shows for a few seconds when you ask what's playing.")
+        self.card = ctk.BooleanVar(value=cfg.get("SONG_CARD", "true") == "true")
+        row(g, "Song card", lambda f: ctk.CTkSwitch(f, variable=self.card, **switch))
+        self.app_music = ctk.BooleanVar(value=cfg.get("APP_MUSIC", "true") == "true")
+        row(g, "Play music when apps open", lambda f: ctk.CTkSwitch(f, variable=self.app_music, **switch))
+        ar = row(g, "Music for apps")
+        aarrow = ctk.CTkLabel(ar, text=f"{len(read_app_music())}  ›", font=(FONT, 15), text_color=MUTED,
+                              cursor="hand2")
+        aarrow.pack(side="right")
+        for wdg in (ar, aarrow) + tuple(ar.winfo_children()):
+            wdg.bind("<Button-1>", lambda e: AppMusicWindow(app))
+        footer(g)
+
         # startup
         g = group("LOWER THE MUSIC", "Turns down Spotify, then brings it back up. Your game and Discord stay as "
                                      "they are. The amount is for Discord.")
@@ -1730,7 +2140,10 @@ class SettingsWindow:
         cfg["SAY_SIR"] = "true" if self.sir.get() else "false"
         cfg["KEEP_RUNNING"] = "true" if self.keep.get() else "false"
         cfg["START_HIDDEN"] = "true" if self.hidden.get() else "false"
+        cfg["SONG_CARD"] = "true" if self.card.get() else "false"
+        cfg["APP_MUSIC"] = "true" if self.app_music.get() else "false"
         cfg["GLASS"] = "true" if self.glass.get() else "false"
+        cfg["GLASS_STYLE"] = self.glass_style.get().lower()
         cfg["GLASS_TINT"] = f"{self.glass_tint.get():.2f}"
         cfg["DUCK_ON_COMMAND"] = "true" if self.duck_cmd.get() else "false"
         cfg["DUCK_FOR_TALK"] = "true" if self.duck.get() else "false"
