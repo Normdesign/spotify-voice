@@ -861,6 +861,14 @@ def handle(cmd, spot, ducked_from, depth=0):
     if not c:
         speak("Didn't catch that.")
         return False
+    if depth == 0 and claude_enabled():
+        c = fix_claude(c)
+        cmd = c                                             # a question goes to Claude with the name fixed too
+        if _NEW_CHAT.fullmatch(c):                           # a normal, saved chat (not a question)
+            log(f"Heard: \"{c}\"")
+            speak("Opening Claude.")
+            claude_new_chat()
+            return False
     log(f"Heard: \"{c}\"")
     if depth == 0:
         res = run_custom(c, spot, ducked_from)
@@ -1561,13 +1569,36 @@ HOTWORDS = ("Spotify, skip, next, pause, play, resume, continue, volume, louder,
             "playlist, shuffle, previous, back")
 
 
+def claude_enabled():
+    """True only when this copy has Claude commands set up."""
+    return (os.getenv("CLAUDE_FALLBACK", "false").lower() == "true"
+            or any(d["type"] == "claude" for d in load_custom()))
+
+
+# what speech recognition tends to write when someone says "Claude"
+_CLAUDE_ALIKE = (r"(?:claude'?s?|claud|clawed|claw|clod|clawd|cloud|clout|clyde|klaud|klaude|klod|"
+                 r"quad|quod|quads|squad|clot|clause|claus|cod|plaud|applaud)")
+_NEW_CHAT = re.compile(r"(?:(?:open|start|make|create|begin|give|get)(?: up)?(?: me)? )?(?:a |the )?"
+                       r"(?:brand )?new (?:claude )?(?:chat|conversation)"
+                       r"(?: (?:with|in|on|for|to) (?:claude|you))?(?: app)?")
+
+
+def fix_claude(c):
+    """'open a new chat with quad' -> 'open a new chat with claude'. Only touches spots where
+    the name makes sense, so songs like 'play cloud nine' are left alone."""
+    c = re.sub(rf"^((?:open|launch|ask|tell)(?: up)?) {_CLAUDE_ALIKE}\b", r"\1 claude", c)
+    c = re.sub(rf"\bnew {_CLAUDE_ALIKE} (chat|conversation)\b", r"new claude \1", c)
+    return re.sub(rf"\b(chat|conversation) (with|in|on) {_CLAUDE_ALIKE}(?= app$|$)", r"\1 \2 claude", c)
+
+
 def transcribe(model, audio, beam_size=5):
     """Whisper with a nudge toward the words this app cares about.
     Hotwords bias spelling (Spotify, skip...) without making it invent them."""
     kw = dict(language="en", beam_size=beam_size, vad_filter=True,
               condition_on_previous_text=False, no_speech_threshold=0.5)
     try:
-        segs, info = model.transcribe(audio, hotwords=HOTWORDS, **kw)
+        words = HOTWORDS + (", Claude, new Claude chat, ask Claude" if claude_enabled() else "")
+        segs, info = model.transcribe(audio, hotwords=words, **kw)
     except TypeError:                       # older faster-whisper without hotwords
         segs, info = model.transcribe(audio, **kw)
     # drop segments Whisper itself thinks are probably not speech (music, noise)
@@ -1595,7 +1626,8 @@ def wake_text_matches(text, phrase):
 
 def text_after_wake(text, phrase):
     """Return what was said after the wake phrase ('hey spotify skip' -> 'skip')."""
-    words = clean_wake_text(text).split()
+    # keep numbers, % and apostrophes: "volume to 30%", "what's 25 times 4"
+    words = re.sub(r"[^a-z0-9%' ]", " ", text.lower().replace("\u2019", "'")).split()
     p = phrase.replace(" ", "")
     best, end = 0.0, 0
     for i in range(len(words)):
