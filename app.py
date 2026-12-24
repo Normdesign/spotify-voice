@@ -204,26 +204,52 @@ def _catch_clicks(w, on):
     sheet = getattr(w, "_sheet", None)
     if not on:
         if sheet:
-            sheet.withdraw()
+            sheet._follow()
         return
     if sheet:
+        sheet._follow()
         return
     sheet = w._sheet = tk.Toplevel(w, bg="#808080")
     sheet.withdraw()
     sheet.overrideredirect(True)
     sheet.attributes("-alpha", 0.01)
+    sheet.geometry("4x4+-3000+-3000")                   # opened off screen once, so its real window exists
+    sheet.deiconify()
+    sheet.update_idletasks()
+
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.WinDLL("user32")
+    u.GetAncestor.restype = u.GetWindow.restype = wintypes.HWND
+    u.GetAncestor.argtypes = u.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+    u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    under, over = u.GetAncestor(sheet.winfo_id(), 2), u.GetAncestor(w.winfo_id(), 2)
+    seen = {"place": None, "due": False}
+
+    def place():
+        # Moving the sheet can itself cause window events, so it only acts when something is really
+        # different, and never through calls that touch the main window. Otherwise it loops forever.
+        seen["due"] = False
+        try:
+            if not w.winfo_exists():
+                return
+            if w.state() not in ("normal", "zoomed") or not _glass_level["on"]:
+                if seen["place"]:
+                    seen["place"] = None
+                    u.ShowWindow(under, 0)
+                return
+            where = (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height())
+            if where != seen["place"] or u.GetWindow(over, 2) != under:
+                seen["place"] = where
+                u.SetWindowPos(under, over, *where, 0x10 | 0x40)      # right below, shown, no focus
+        except Exception:
+            pass
 
     def follow(e=None):
-        if e is not None and e.widget is not w:
-            return
-        if not w.winfo_exists() or w.state() not in ("normal", "zoomed") or not _glass_level["on"]:
-            sheet.withdraw()
-            return
-        sheet.geometry(f"{w.winfo_width()}x{w.winfo_height()}+{w.winfo_rootx()}+{w.winfo_rooty()}")
-        if sheet.state() != "normal":
-            sheet.deiconify()
-        sheet.attributes("-topmost", bool(w.attributes("-topmost")))
-        sheet.lower(w)
+        if (e is None or e.widget is w) and not seen["due"]:
+            seen["due"] = True
+            w.after(30, place)
 
     def wheel(e):
         def find(c):
@@ -241,6 +267,7 @@ def _catch_clicks(w, on):
     sheet.bind("<MouseWheel>", wheel)
     for ev in ("<Configure>", "<Map>", "<Unmap>", "<FocusIn>"):
         w.bind(ev, follow, add="+")
+    sheet._follow = follow
     follow()
 
 

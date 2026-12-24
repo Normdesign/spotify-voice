@@ -27,6 +27,7 @@ def main():
     sv.STOP.wait()
 sv.main = main; sys.modules["spotify_voice"] = sv
 back = subprocess.Popen([sys.executable, "-c", BACK]); time.sleep(3)
+import faulthandler; faulthandler.dump_traceback_later(45, exit=True)
 import app
 app.GLASS_STATE = 2                                # see-through without blur: the test machine has no graphics card
 root = app.ctk.CTk(); a = app.App(root); root.geometry("+30+0"); root.attributes("-topmost", True)

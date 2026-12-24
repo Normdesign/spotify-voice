@@ -7,6 +7,8 @@ ran = []
 sv = types.ModuleType("spotify_voice"); sv.STOP = threading.Event(); sv.submit = ran.append; sv.start_ducker = sv.stop_ducker = lambda: None
 def main(): sv.log("Signed in to Spotify as Norm"); sv.STOP.wait()
 sv.main = main; sys.modules["spotify_voice"] = sv
+import faulthandler
+faulthandler.dump_traceback_later(75, exit=True)          # say where it hung instead of hanging
 import app
 import tkinter as tk
 u = ctypes.WinDLL("user32"); u.GetForegroundWindow.restype = u.WindowFromPoint.restype = u.GetAncestor.restype = ctypes.c_void_p
@@ -30,9 +32,19 @@ def step2(before):
     hit = u.GetAncestor(u.WindowFromPoint(P(root.winfo_rootx() + 8, root.winfo_rooty() + 300)), 2)
     res["glass gap hits"] = "sheet" if hit == top(root._sheet) else "window" if hit == top(root) else "SOMETHING BEHIND"
     assert res["glass gap hits"] != "SOMETHING BEHIND"
-    root.withdraw(); root.update(); assert root._sheet.state() == "withdrawn", "sheet left behind in tray"; root.deiconify()
+    sheet = top(root._sheet)
+    assert u.IsWindowVisible(ctypes.c_void_p(sheet)), "sheet not shown"
+    root.withdraw(); root.after(400, lambda: step2b(sheet))
+def step2b(sheet):
+    assert not u.IsWindowVisible(ctypes.c_void_p(sheet)), "sheet left behind in tray"; root.deiconify()
     res["proc"] = subprocess.Popen(["notepad.exe"]); root.after(7000, step3)
 def step3():
+    n = [0]; root.bind("<Configure>", lambda e: n.__setitem__(0, n[0] + 1), add="+"); root.geometry("+60+10")
+    root.after(1500, lambda: step4(n))
+def step4(n):
+    res["events after one move"] = n[0]
+    r = (root.winfo_rootx(), root.winfo_rooty()); s = (root._sheet.winfo_rootx(), root._sheet.winfo_rooty())
+    assert n[0] < 60, "event storm"; assert abs(r[0] - s[0]) < 3 and abs(r[1] - s[1]) < 3, (r, s)
     assert ran == ["play the album Octane"], ran
     assert app.SongCard.current is None, "card never went away"
     res["app list with notepad"] = app.open_apps(); res["proc"].kill()
