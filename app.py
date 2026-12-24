@@ -101,12 +101,14 @@ FONT = "Segoe UI Variable Display"   # closest Windows match to Apple's SF Pro
 # lighter colors are laid over it like panes of glass. The slider works like Apple's:
 # left is clear, right is tinted, and it changes live.
 GLASS_ON = False
+GLASS_STATE = 4                 # Windows' blurred acrylic
+RIM = 0                         # keeps divider lines off a glass card's bright edge
 _glass_windows = []
 
 
 def use_glass_colors():
-    global GLASS_ON, CARD, CARD2, LINE, MUTED, GREY
-    GLASS_ON = True
+    global GLASS_ON, CARD, CARD2, LINE, MUTED, GREY, RIM
+    GLASS_ON, RIM = True, 1
     CARD, CARD2, LINE, MUTED, GREY = "#232327", "#3a3a40", "#46464c", "#c2c2c8", "#6a6a70"
 
 
@@ -119,6 +121,13 @@ def Card(parent):
 
 def GlassWindow(parent):
     w = ctk.CTkToplevel(parent, fg_color=BG)
+
+    def icon():
+        try:
+            w.iconbitmap(os.path.join(RES_DIR, "app.ico"))
+        except Exception:
+            pass
+    w.after(300, icon)                          # the toolkit sets its own icon at 200 ms
     add_glass_window(w)
     return w
 
@@ -165,7 +174,7 @@ def _paint_glass(w, on, tint):
     u.SetWindowCompositionAttribute.argtypes = [wintypes.HWND, ctypes.c_void_p]
     hwnd = u.GetAncestor(w.winfo_id(), 2)
     alpha = int(255 * (0.22 + 0.68 * tint))
-    accent = Accent(4 if on else 0, 2, (alpha << 24) | 0x140F0F if on else 0, 0)     # 4 = blurred acrylic
+    accent = Accent(GLASS_STATE if on else 0, 2, (alpha << 24) | 0x140F0F if on else 0, 0)
     data = Data(19, ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p), ctypes.sizeof(accent))
     u.SetWindowCompositionAttribute(hwnd, ctypes.byref(data))
 
@@ -412,7 +421,7 @@ class App:
                      anchor="w").pack(anchor="w", padx=40, pady=(22, 4))
         card = Card(r)
         card.pack(fill="x", padx=24)
-        ctk.CTkFrame(card, fg_color="transparent", height=10).pack()
+        ctk.CTkFrame(card, fg_color="transparent", height=8).pack(pady=(2, 0))
         self.heard = ctk.CTkLabel(card, text="Nothing yet", font=(FONT, 17, "bold"), text_color=FG,
                                   wraplength=360, justify="left", anchor="w")
         self.heard.pack(anchor="w", fill="x", padx=18, pady=(4, 0))
@@ -796,7 +805,7 @@ class App:
             g.pack(fill="x", padx=14)
             for i, (title, examples) in enumerate(rows):
                 if i:
-                    tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+                    tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
                 ctk.CTkLabel(g, text=title, font=(FONT, 15), text_color=FG,
                              anchor="w").pack(anchor="w", padx=16, pady=(10, 0))
                 ctk.CTkLabel(g, text=examples, font=(FONT, 13), text_color=MUTED, anchor="w",
@@ -1064,7 +1073,7 @@ class KeybindsWindow:
                          anchor="w").pack(anchor="w", padx=16, pady=14)
         for i, item in enumerate(items):
             if i:
-                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
             f = ctk.CTkFrame(g, fg_color="transparent")
             f.pack(fill="x", padx=16, pady=9)
             t = ctk.CTkFrame(f, fg_color="transparent")
@@ -1088,7 +1097,7 @@ class KeybindsWindow:
                                       corner_radius=8, fg_color=CARD2, hover_color=LINE, text_color=BLUE,
                                       font=(FONT, 13), command=self._record)
         self.keys_btn.pack(side="right")
-        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0), pady=(8, 0))
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM), pady=(8, 0))
         ctk.CTkLabel(g, text="Runs this command", font=(FONT, 15), text_color=FG,
                      anchor="w").pack(anchor="w", padx=16, pady=(10, 4))
         self.cmd_entry = ctk.CTkEntry(g, placeholder_text="e.g. skip, volume up 10, play my gym playlist",
@@ -1189,7 +1198,7 @@ class CustomCommandsWindow:
         verbs = {v[0]: (k, v[2]) for k, v in CUSTOM_KINDS.items()}
         for i, item in enumerate(items):
             if i:
-                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
             f = ctk.CTkFrame(g, fg_color="transparent")
             f.pack(fill="x", padx=16, pady=9)
             t = ctk.CTkFrame(f, fg_color="transparent")
@@ -1217,7 +1226,7 @@ class CustomCommandsWindow:
                      anchor="w").pack(anchor="w", padx=16, pady=(12, 4))
         self.phrase_entry = ctk.CTkEntry(g, placeholder_text="e.g. gym time", **entry)
         self.phrase_entry.pack(fill="x", padx=16)
-        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0), pady=(12, 0))
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM), pady=(12, 0))
         row = ctk.CTkFrame(g, fg_color="transparent")
         row.pack(fill="x", padx=16, pady=(10, 4))
         ctk.CTkLabel(row, text="Do this", font=(FONT, 15), text_color=FG).pack(side="left")
@@ -1505,7 +1514,7 @@ class SettingsWindow:
 
         def row(g, title, make=None):
             if g._rows:
-                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
             g._rows += 1
             f = ctk.CTkFrame(g, fg_color="transparent")
             f.pack(fill="x", padx=16, pady=9)
@@ -1516,7 +1525,7 @@ class SettingsWindow:
 
         def slider_row(g, left, right, var, lo, hi, command=None):
             if g._rows:
-                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
             g._rows += 1
             f = ctk.CTkFrame(g, fg_color="transparent")
             f.pack(fill="x", padx=16, pady=10)
@@ -1600,7 +1609,7 @@ class SettingsWindow:
         entry = dict(fg_color=CARD2, border_width=0, corner_radius=8, height=34, font=(FONT, 13),
                      text_color=FG, placeholder_text_color=MUTED)
         kf = ctk.CTkFrame(g, fg_color="transparent")
-        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
         kf.pack(fill="x")
         ctk.CTkLabel(kf, text="Client ID", font=(FONT, 15), text_color=FG, anchor="w").pack(anchor="w", padx=16, pady=(9, 4))
         self.cid = ctk.StringVar(value=cfg.get("SPOTIPY_CLIENT_ID", ""))
@@ -1626,7 +1635,7 @@ class SettingsWindow:
         arrow.pack(side="right")
         for wdg in (cr, arrow) + tuple(cr.winfo_children()):
             wdg.bind("<Button-1>", lambda e: CustomCommandsWindow(app))
-        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, RIM))
         kr = row(g, "Keybinds")
         karrow = ctk.CTkLabel(kr, text=f"{len(read_keybinds())}  ›", font=(FONT, 15), text_color=MUTED,
                               cursor="hand2")

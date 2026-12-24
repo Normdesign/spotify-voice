@@ -17,6 +17,7 @@ out = os.path.abspath("shots"); os.makedirs(out, exist_ok=True)
 data = tempfile.mkdtemp(); os.environ["APPDATA"] = data
 os.makedirs(os.path.join(data, "Spotify Voice"))
 level = sys.argv[1]
+state = int(sys.argv[2]) if len(sys.argv) > 2 else 4      # 4 needs a graphics card; 2 and 3 don't
 with open(os.path.join(data, "Spotify Voice", ".env"), "w") as f:
     f.write(f"SPOTIPY_CLIENT_ID={'0' * 32}\nGLASS={'false' if level == 'off' else 'true'}\nGLASS_TINT={level if level != 'off' else 0.5}\n")
 sv = types.ModuleType("spotify_voice"); sv.STOP = threading.Event(); sv.submit = sv.start_ducker = sv.stop_ducker = lambda *a: None
@@ -28,10 +29,11 @@ sv.main = main; sys.modules["spotify_voice"] = sv
 back = subprocess.Popen([sys.executable, "-c", BACK]); time.sleep(3)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import app
+app.GLASS_STATE = state
 from PIL import ImageGrab
 root = app.ctk.CTk(); a = app.App(root); root.geometry("+30+0"); root.attributes("-topmost", True)
 def settings():
     a.open_settings(); w = app._glass_windows[-1]; w.geometry("+500+0"); w.attributes("-topmost", True); w.after(2500, shot)
 def shot():
-    ImageGrab.grab(bbox=(0, 0, 980, 740)).save(os.path.join(out, f"glass_{level}.png")); back.kill(); os._exit(0)
+    ImageGrab.grab(bbox=(0, 0, 980, 740)).save(os.path.join(out, f"glass_{level}_{state}.png")); back.kill(); os._exit(0)
 root.after(3500, settings); root.mainloop()
