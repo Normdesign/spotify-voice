@@ -23,3 +23,5 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python test_duck_logic.py
       - run: python test_duck_windows.py
+      - run: python test_extras_logic.py
+      - run: python test_online.py
