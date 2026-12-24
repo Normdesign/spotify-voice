@@ -2037,6 +2037,13 @@ class Onboarding:
             self.btn.configure(text="Try again", state="normal")
 
 
+ABOUT = ("Spotify Voice lets you control Spotify with your voice while you play, work or do anything else. "
+         "Say \u201c{wake}\u201d, then what you want, like \u201cskip\u201d or \u201cplay some Drake.\u201d\n\n"
+         "It can also make playlists, find a song you half remember, turn the music down while people talk in Discord, "
+         "close apps, and run commands you make yourself.\n\n"
+         "It listens on this PC, so your voice is never sent anywhere. Playing music needs Spotify Premium.")
+
+
 class SettingsWindow:
     def __init__(self, app):
         self.app = app
@@ -2256,7 +2263,7 @@ class SettingsWindow:
 
         g = group("GENERAL", f"Keep running: closing the window hides it by the clock and it keeps listening. "
                              f"Start hidden: when Windows starts, no window opens, just the icon by the clock. "
-                             f"Right-click that icon to open or quit.  ·  Version {APP_VERSION}")
+                             f"Right-click that icon to open or quit.")
         self.keep = ctk.BooleanVar(value=cfg.get("KEEP_RUNNING", "true") == "true")
         row(g, "Keep running when closed", lambda f: ctk.CTkSwitch(f, variable=self.keep, **switch))
         self.startup = ctk.BooleanVar(value=startup_enabled())
@@ -2264,6 +2271,13 @@ class SettingsWindow:
         self.hidden = ctk.BooleanVar(value=cfg.get("START_HIDDEN", "true") == "true")
         row(g, "Start hidden (tray only)", lambda f: ctk.CTkSwitch(f, variable=self.hidden, **switch))
         footer(g)
+
+        g = group("ABOUT")
+        if not extras.is_maker():                             # the maker knows what it is
+            ctk.CTkLabel(g, text=ABOUT.format(wake=app.wake_name), font=(FONT, 14), text_color=FG, justify="left", anchor="w",
+                         wraplength=310).pack(anchor="w", padx=16, pady=(14, 12))
+            g._rows += 1
+        row(g, "Version", lambda f: ctk.CTkLabel(f, text=APP_VERSION, font=(FONT, 15), text_color=MUTED))
         ctk.CTkFrame(body, fg_color="transparent", height=12).pack()
 
         bar = ctk.CTkFrame(w, fg_color="transparent")
