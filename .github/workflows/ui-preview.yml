@@ -6,12 +6,15 @@ on:
     branches: [main]
     paths: [".github/workflows/ui-preview.yml"]
   workflow_dispatch:
+concurrency:
+  group: look-preview
+  cancel-in-progress: true
 permissions:
   contents: write
 jobs:
   shots:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,3 +37,4 @@ jobs:
           if ($bad) { exit 1 }
           Start-Sleep 600
           git push origin --delete ui-preview
+          exit 0
