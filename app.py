@@ -67,6 +67,7 @@ DEFAULTS = {
     "SAY_SIR": "true",
     "KEEP_RUNNING": "true",
     "START_HIDDEN": "true",
+    "DUCK_ON_COMMAND": "true",
     "DUCK_FOR_TALK": "true",
     "DUCK_TALK_LEVEL": "30",
     "CHIME": "true",
@@ -1523,10 +1524,12 @@ class SettingsWindow:
             wdg.bind("<Button-1>", lambda e: KeybindsWindow(app))
 
         # startup
-        g = group("DISCORD", "Turns down Spotify while someone talks in Discord, then brings it back up. "
-                             "Your game and Discord stay as they are.")
+        g = group("LOWER THE MUSIC", "Turns down Spotify, then brings it back up. Your game and Discord stay as "
+                                     "they are. The amount is for Discord.")
+        self.duck_cmd = ctk.BooleanVar(value=cfg.get("DUCK_ON_COMMAND", "true") == "true")
+        row(g, "While I give a command", lambda f: ctk.CTkSwitch(f, variable=self.duck_cmd, **switch))
         self.duck = ctk.BooleanVar(value=cfg.get("DUCK_FOR_TALK", "true") == "true")
-        row(g, "Lower music when people talk", lambda f: ctk.CTkSwitch(f, variable=self.duck, **switch))
+        row(g, "When people talk in Discord", lambda f: ctk.CTkSwitch(f, variable=self.duck, **switch))
         amounts = {"A little": "60", "Medium": "30", "A lot": "12"}
         self.duck_amounts = amounts
         now = cfg.get("DUCK_TALK_LEVEL", "30")
@@ -1606,6 +1609,7 @@ class SettingsWindow:
         cfg["SAY_SIR"] = "true" if self.sir.get() else "false"
         cfg["KEEP_RUNNING"] = "true" if self.keep.get() else "false"
         cfg["START_HIDDEN"] = "true" if self.hidden.get() else "false"
+        cfg["DUCK_ON_COMMAND"] = "true" if self.duck_cmd.get() else "false"
         cfg["DUCK_FOR_TALK"] = "true" if self.duck.get() else "false"
         cfg["DUCK_TALK_LEVEL"] = self.duck_amounts.get(self.duck_amount.get(), "30")
         old_id = cfg.get("SPOTIPY_CLIENT_ID")

@@ -2012,6 +2012,8 @@ def main():
                     DUCKER.paused = True
                     if DUCKER.base is not None:               # already turned down: people are talking
                         return
+                if os.getenv("DUCK_ON_COMMAND", "true").lower() != "true":
+                    return
                 pb = spot.playback()
                 if pb and pb.get("is_playing") and pb.get("device"):
                     v = pb["device"].get("volume_percent")
