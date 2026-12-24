@@ -67,6 +67,8 @@ DEFAULTS = {
     "SAY_SIR": "true",
     "KEEP_RUNNING": "true",
     "START_HIDDEN": "true",
+    "DUCK_FOR_TALK": "true",
+    "DUCK_TALK_LEVEL": "30",
     "CHIME": "true",
     "CHIME_VOLUME": "0.12",
     "LASTFM_API_KEY": "",
@@ -280,6 +282,7 @@ class App:
         root.after(100, self._pump)
         root.after(4000, self.check_updates)
         root.after(500, self._watch_show_request)
+        root.after(1500, self._start_ducker)
 
         self.start_hidden = ("--minimized" in sys.argv and self.cfg.get("START_HIDDEN", "true") == "true"
                              and not self.first_run and self._has_key())
@@ -553,10 +556,25 @@ class App:
                 self.tray.stop()
         except Exception:
             pass
+        self._put_volume_back()
         self.root.destroy()
         os._exit(0)
 
     # ---------------------------------------------------------- engine
+    def _start_ducker(self):
+        # wait for start() to load the engine: it reads the settings once, after sign-up has saved them
+        if self.engine is None:
+            self.root.after(2000, self._start_ducker)
+        else:
+            self.engine.start_ducker()
+
+    def _put_volume_back(self):
+        try:
+            if self.engine:
+                self.engine.stop_ducker()
+        except Exception:
+            pass
+
     def _load_engine(self):
         if self.engine is None:
             import spotify_voice as sv
@@ -670,7 +688,8 @@ class App:
             ("PLAYLISTS", [("Like this song", "make a playlist based on what I'm listening to"),
                            ("Your mix", "make me a playlist · make a playlist of my top songs"),
                            ("Name it", "add “called [name]”")]),
-            ("OTHER", [("Info", "what's playing"), ("Save", "like this song"), ("Queue", "queue [song]")]),
+            ("OTHER", [("What's playing", "what's playing? · what song is this? (always answers out loud)"),
+                       ("Save it", "save this · like this song"), ("Queue", "queue [song]")]),
         ]
         mine = read_custom()
         if mine:
@@ -780,6 +799,7 @@ class App:
                 self.engine.STOP.set()
         except Exception:
             pass
+        self._put_volume_back()
         self.root.destroy()
         os._exit(0)
 
@@ -797,6 +817,7 @@ class App:
         args = [sys.executable] if FROZEN else [sys.executable, os.path.abspath(__file__)]
         args.append("--restarted")
         subprocess.Popen(args, close_fds=True)
+        self._put_volume_back()
         self.root.destroy()
         os._exit(0)
 
@@ -1502,6 +1523,20 @@ class SettingsWindow:
             wdg.bind("<Button-1>", lambda e: KeybindsWindow(app))
 
         # startup
+        g = group("DISCORD", "Turns down Spotify while someone talks in Discord, then brings it back up. "
+                             "Your game and Discord stay as they are.")
+        self.duck = ctk.BooleanVar(value=cfg.get("DUCK_FOR_TALK", "true") == "true")
+        row(g, "Lower music when people talk", lambda f: ctk.CTkSwitch(f, variable=self.duck, **switch))
+        amounts = {"A little": "60", "Medium": "30", "A lot": "12"}
+        self.duck_amounts = amounts
+        now = cfg.get("DUCK_TALK_LEVEL", "30")
+        self.duck_amount = ctk.StringVar(value=next((k for k, v in amounts.items() if v == now), "Medium"))
+        row(g, "How much", lambda f: ctk.CTkOptionMenu(
+            f, variable=self.duck_amount, values=list(amounts), width=130, fg_color=CARD2, button_color=CARD2,
+            button_hover_color=LINE, text_color=FG, dropdown_fg_color=CARD2, dropdown_hover_color=LINE,
+            corner_radius=8, font=(FONT, 13), dropdown_font=(FONT, 13), height=30))
+        footer(g)
+
         g = group("GENERAL", f"Keep running: closing the window hides it by the clock and it keeps listening. "
                              f"Start hidden: when Windows starts, no window opens, just the icon by the clock. "
                              f"Right-click that icon to open or quit.  ·  Version {APP_VERSION}")
@@ -1571,6 +1606,8 @@ class SettingsWindow:
         cfg["SAY_SIR"] = "true" if self.sir.get() else "false"
         cfg["KEEP_RUNNING"] = "true" if self.keep.get() else "false"
         cfg["START_HIDDEN"] = "true" if self.hidden.get() else "false"
+        cfg["DUCK_FOR_TALK"] = "true" if self.duck.get() else "false"
+        cfg["DUCK_TALK_LEVEL"] = self.duck_amounts.get(self.duck_amount.get(), "30")
         old_id = cfg.get("SPOTIPY_CLIENT_ID")
         cfg["SPOTIPY_CLIENT_ID"] = self.cid.get().strip()
         cfg["SPOTIPY_CLIENT_SECRET"] = ""
@@ -1622,7 +1659,22 @@ def show_requested():
     return bool(_instance) and _instance["k"].WaitForSingleObject(_instance["show"], 0) == 0
 
 
+def check_audio():
+    """Used by the build test: can the packaged app talk to Windows' volume mixer?"""
+    try:
+        import spotify_voice as sv
+        w = sv._WinAudio()
+        w.refresh()
+        result = f"ok: {len(w.voice)} voice, {len(w.music)} music"
+    except Exception as e:
+        result = f"{e.__class__.__name__}: {e}"
+    with open(os.path.join(DATA_DIR, "audio_check.txt"), "w", encoding="utf-8") as f:
+        f.write(result)
+
+
 def main():
+    if "--check-audio" in sys.argv:
+        return check_audio()
     if not claim_single_instance():
         return
     root = ctk.CTk()

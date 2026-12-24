@@ -839,7 +839,13 @@ def run_custom(c, spot, ducked_from):
                     time.sleep(0.3)
         elif kind == "website":
             import webbrowser
-            webbrowser.open(value if re.match(r"^[a-z]+://", value) else "https://" + value)
+            if re.match(r"^[a-z][a-z0-9+.-]*://", value, re.I):
+                if value.lower().startswith(("http://", "https://")):
+                    webbrowser.open(value)
+                else:                                        # game and app links: steam://, com.epicgames.launcher://
+                    os.startfile(value)
+            else:
+                webbrowser.open("https://" + value)
         elif kind == "app":
             os.startfile(os.path.expandvars(value))
         elif kind == "say":
@@ -852,6 +858,275 @@ def run_custom(c, spot, ducked_from):
     except Exception as e:
         log(f"Custom command failed: {e}")
     return set_vol
+
+
+# ------------------------------------------------- turn the music down while people talk in Discord
+VOICE_APPS = {"discord.exe", "discordptb.exe", "discordcanary.exe"}
+MUSIC_APPS = {"spotify.exe"}
+
+
+class _WinAudio:
+    """Per-app sound levels from Windows' volume mixer, across every output device
+    (Discord and Spotify are often sent to different ones)."""
+
+    def __init__(self):
+        import comtypes
+        comtypes.CoInitialize()
+        self.voice, self.music = [], []
+
+    def refresh(self):
+        import comtypes
+        import psutil
+        from pycaw.pycaw import AudioUtilities, IAudioSessionManager2, IAudioSessionControl2
+        from pycaw.api.audioclient import ISimpleAudioVolume
+        from pycaw.api.endpointvolume import IAudioMeterInformation
+        voice, music = [], []
+        devices = AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(0, 1)     # outputs, active
+        for i in range(devices.GetCount()):
+            try:
+                mgr = devices.Item(i).Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
+                sessions = mgr.QueryInterface(IAudioSessionManager2).GetSessionEnumerator()
+                for j in range(sessions.GetCount()):
+                    try:
+                        ctl = sessions.GetSession(j).QueryInterface(IAudioSessionControl2)
+                        pid = ctl.GetProcessId()
+                        name = psutil.Process(pid).name().lower() if pid else ""
+                        if name in VOICE_APPS:
+                            voice.append(ctl.QueryInterface(IAudioMeterInformation))
+                        elif name in MUSIC_APPS:
+                            music.append(ctl.QueryInterface(ISimpleAudioVolume))
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        self.voice, self.music = voice, music
+
+    def voice_level(self):
+        return max((self._try(m.GetPeakValue, 0.0) for m in self.voice), default=0.0)
+
+    def get_music(self):
+        return next((v for v in (self._try(m.GetMasterVolume, None) for m in self.music) if v is not None), None)
+
+    def set_music(self, v):
+        for m in self.music:
+            self._try(lambda: m.SetMasterVolume(max(0.0, min(1.0, v)), None), None)
+
+    @staticmethod
+    def _try(fn, default):
+        try:
+            return fn()
+        except Exception:
+            return default
+
+
+class TalkDucker:
+    """Lowers Spotify (and only Spotify) while someone is talking in Discord."""
+    TICK = 0.05
+    LOUD = 0.015            # quieter than this is just an open mic's hiss
+    START = 0.15            # this much talking before it reacts, so blips and pings don't count
+    HOLD = 1.2              # stay down through the short gaps between words
+
+    def __init__(self, level=30, audio=None, clock=time.monotonic):
+        self.level = max(0.0, min(1.0, level / 100))
+        self.audio, self.clock = audio, clock
+        self.base = None                  # Spotify's own volume while it's turned down, else None
+        self.last_set = None
+        self.loud_for, self.last_loud = 0.0, -99.0
+        self.ignore_until_quiet = False
+        self.paused = False               # a voice command is running: leave the volume alone
+        self.restore_now = False          # ask the thread to put the volume straight back
+        self.quit = threading.Event()
+        self.note = os.path.join(DATA_DIR, "music_volume.txt")
+
+    # Windows remembers each app's volume, so if this app is closed mid-sentence Spotify would stay
+    # quiet. The real volume is written down while it's lowered, and put back on the next start.
+    def _remember(self, v):
+        try:
+            if v is None:
+                os.path.exists(self.note) and os.remove(self.note)
+            else:
+                with open(self.note, "w") as f:
+                    f.write(f"{v:.4f}")
+        except Exception:
+            pass
+
+    def recover(self):
+        try:
+            with open(self.note) as f:
+                v = float(f.read())
+        except Exception:
+            return
+        if self.audio.get_music() is not None:
+            self.audio.set_music(v)
+            self._remember(None)
+
+    def _set(self, v):
+        self.audio.set_music(v)
+        self.last_set = v
+
+    def step(self):
+        now, cur = self.clock(), self.audio.get_music()
+        if cur is None:                                       # Spotify isn't open
+            self.base = None
+            return
+        if self.audio.voice_level() > self.LOUD:
+            self.loud_for += self.TICK
+            self.last_loud = now
+        elif now - self.last_loud > 0.25:
+            self.loud_for = 0.0
+        talking = (now - self.last_loud < self.HOLD) and (self.base is not None or self.loud_for >= self.START)
+        if now - self.last_loud >= self.HOLD:
+            self.ignore_until_quiet = False
+        if self.paused:
+            return
+        if self.base is not None and self.last_set is not None and abs(cur - self.last_set) > 0.05:
+            # you (or a voice command) changed the volume meanwhile: that wins
+            self.base = self.last_set = None
+            self._remember(None)
+            self.ignore_until_quiet = True
+            return
+        if talking and not self.ignore_until_quiet:
+            if self.base is None:
+                if cur < 0.02:
+                    return                                    # muted anyway
+                self.base = cur
+                self._remember(cur)
+            low = self.base * self.level
+            if cur > low + 0.005:
+                self._set(max(low, cur - self.base * 0.2))     # down in about a fifth of a second
+        elif self.base is not None:
+            if cur < self.base - 0.005:
+                self._set(min(self.base, cur + self.base * 0.05))   # and gently back up
+            else:
+                self.base = self.last_set = None
+                self._remember(None)
+
+    def restore(self):
+        """Back to normal right away."""
+        self.restore_now = False
+        if self.base is not None and self.audio:
+            self.audio.set_music(self.base)
+            self.base = self.last_set = None
+            self._remember(None)
+
+    def run(self):
+        try:
+            self.audio = self.audio or _WinAudio()
+            self.audio.refresh()
+        except Exception as e:
+            log(f"Lowering music while people talk isn't available ({e.__class__.__name__}: {e})")
+            return
+        self.recover()
+        refreshed = time.monotonic()
+        while not self.quit.wait(self.TICK):
+            try:
+                if time.monotonic() - refreshed > 3:           # apps open and close, calls start and end
+                    self.audio.refresh()
+                    refreshed = time.monotonic()
+                    if self.base is None:
+                        self.recover()
+                if self.restore_now:
+                    self.restore()
+                self.step()
+            except Exception:
+                time.sleep(1)
+        self.restore()
+
+
+DUCKER = None
+
+
+def start_ducker():
+    """Started with the app, so it works whether or not voice commands are listening."""
+    global DUCKER
+    if DUCKER is None and sys.platform.startswith("win") and os.getenv("DUCK_FOR_TALK", "true").lower() == "true":
+        DUCKER = TalkDucker(int(float(os.getenv("DUCK_TALK_LEVEL", "30"))))
+        threading.Thread(target=DUCKER.run, daemon=True).start()
+
+
+def stop_ducker():
+    """Called right before the app closes. Waits for the volume to be put back."""
+    if DUCKER:
+        DUCKER.quit.set()
+        end = time.time() + 1.5
+        while DUCKER.base is not None and time.time() < end:
+            time.sleep(0.02)
+
+
+_VOLUME_WORDS = re.compile(r"vol|loud|quiet|soft|turn|crank|mute|percent|%|higher|lower|blast|boost|bump")
+
+
+def before_command(text):
+    """A volume command needs the real volume, not the turned-down one."""
+    if DUCKER and DUCKER.base is not None and _VOLUME_WORDS.search(text.lower()):
+        DUCKER.paused = True
+        end = time.time() + 0.5
+        DUCKER.restore_now = True
+        while time.time() < end and DUCKER.base is not None:
+            time.sleep(0.02)
+        time.sleep(0.8)                                       # Spotify takes a moment to report it
+
+
+_SONG = r"(?:song|track|tune|music|one)"
+_WHEN = r"(?: (?:right now|now|currently|at the moment))?"
+NOW_PLAYING = re.compile(
+    rf"(?:(?:tell me |do you know )?(?:what|whats|who|whos|which)(?: s| is)?(?: the)?(?: name of)?(?: {_SONG})?"
+    rf"(?: (?:is|s))?(?: currently)? (?:playing|this(?: {_SONG})?(?: called)?|singing(?: this(?: {_SONG})?)?|"
+    rf"sings this(?: {_SONG})?|this by|on)"
+    rf"|(?:what|whats|which)(?: {_SONG})? am i listening to"
+    rf"|(?:what|whats)(?: s| is)? (?:the )?(?:name of (?:this|the) {_SONG}|{_SONG} name|this {_SONG} called|the {_SONG} called)"
+    rf"|name (?:this|that) {_SONG}|now playing|who (?:made|is) this(?: {_SONG})?(?: by)?){_WHEN}")
+SAVE_THIS = re.compile(
+    rf"(?:i )?(?:save|like|love|favou?rite|heart)(?: (?:this|that|it|the))(?: {_SONG})?"
+    r"(?: (?:to|in|into) (?:my |the )?(?:liked(?: songs)?|likes|library|favou?rites|songs))?"
+    rf"|(?:save|add|put) (?:this|that|it|the)(?: {_SONG})? (?:to|in|into|on) (?:my |the )?"
+    r"(?:liked(?: songs)?|likes|library|favou?rites)|save|save (?:song|track)|like (?:song|track)")
+
+
+def _spoken_title(name):
+    """Drop the clutter nobody says out loud: '- Remastered 2011', '(feat. ...)'."""
+    short = re.sub(r"\s+[-\u2013]\s+[^-]*\b(remaster(ed)?|version|mono|stereo|mix|edit)\b.*$", "", name, flags=re.I)
+    short = re.sub(r"\s*[(\[](feat|ft|with|featuring|\d{4} remaster|remaster)[^)\]]*[)\]]", "", short, flags=re.I)
+    return short.strip() or name
+
+
+def _join_names(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _current_item(spot):
+    """The song or podcast that's loaded right now, or None. Errors are raised, not hidden."""
+    pb = spot.sp.current_playback(additional_types="track,episode")
+    return (pb or {}).get("item"), pb or {}
+
+
+def now_playing(spot):
+    """Always answered out loud, even with Talk back off: you asked, probably from inside a game."""
+    item, pb = _current_item(spot)
+    if not item:
+        speak("That's an ad." if pb.get("currently_playing_type") == "ad" else "Nothing's playing.", force=True)
+        return
+    who = [a["name"] for a in item.get("artists") or []] or [(item.get("show") or {}).get("name") or ""]
+    log(f"Now playing: {item['name']} \u2014 {', '.join(who)}")
+    lead = "This is" if pb.get("is_playing") else "Paused on"
+    speak(f"{lead} {_spoken_title(item['name'])}" + (f", by {_join_names(who)}." if who[0] else "."),
+          quiet_log=True, force=True)
+
+
+def save_current(spot):
+    item, _ = _current_item(spot)
+    if not item or not (item.get("uri") or "").startswith("spotify:track:"):
+        speak("There's no song playing to save.")
+        return
+    title = _spoken_title(item["name"])
+    try:
+        if spot.sp.current_user_saved_tracks_contains([item["uri"]])[0]:
+            speak(f"{title} is already in your Liked Songs.")
+            return
+    except Exception:
+        pass                                                 # can't check: saving again does no harm
+    spot.sp.current_user_saved_tracks_add([item["uri"]])
+    speak(f"Saved {title} to your Liked Songs.")
 
 
 def handle(cmd, spot, ducked_from, depth=0):
@@ -875,7 +1150,14 @@ def handle(cmd, spot, ducked_from, depth=0):
         if res is not None:
             return res
 
-    # --- volume
+    # --- what's playing / save this (checked early so other words in the phrase can't grab them)
+    if NOW_PLAYING.fullmatch(c.replace("'", " ")):
+        now_playing(spot)
+        return False
+    if SAVE_THIS.fullmatch(c):
+        save_current(spot)
+        return False
+
     # --- volume by numbers / percent
     vol = parse_volume_command(c)
     if vol:
@@ -979,22 +1261,6 @@ def handle(cmd, spot, ducked_from, depth=0):
         return False
 
     # --- info / library
-    if re.search(r"(what s playing|what is playing|what song is this|what s this song|who is this|who sings this|what is this)", c.replace("'", " ")):
-        pb = spot.playback()
-        item = pb and pb.get("item")
-        if item:
-            speak(f"{item['name']} by {', '.join(a['name'] for a in item['artists'])}.")
-        else:
-            speak("Nothing's playing.")
-        return False
-    if re.search(r"\b(like this|like it|save this|love this|add (this|it) to (my )?liked)", c):
-        pb = spot.playback()
-        item = pb and pb.get("item")
-        if item:
-            sp.current_user_saved_tracks_add([item["id"]])
-            speak("Saved to your Liked Songs.")
-        return False
-
     # --- queue
     m = re.fullmatch(r"(?:queue|add) (.+?)(?: to (?:the )?queue)?", c)
     if m and (c.startswith("queue") or "queue" in c):
@@ -1566,7 +1832,7 @@ def confirm_wake(whisper, audio_int16):
 
 
 HOTWORDS = ("Spotify, skip, next, pause, play, resume, continue, volume, louder, quieter, "
-            "playlist, shuffle, previous, back")
+            "playlist, shuffle, previous, back, what's playing, save this")
 
 
 def claude_enabled():
@@ -1712,9 +1978,13 @@ def main():
 
     def run_typed(text):
         try:
+            before_command(text)
             handle(text, spot, None)
         except Exception as e:
             log(f"Error: {e}")
+        finally:
+            if DUCKER:
+                DUCKER.paused = False
 
     try:
         while True:
@@ -1738,6 +2008,10 @@ def main():
 
             def duck():
                 nonlocal ducked_from
+                if DUCKER:
+                    DUCKER.paused = True
+                    if DUCKER.base is not None:               # already turned down: people are talking
+                        return
                 pb = spot.playback()
                 if pb and pb.get("is_playing") and pb.get("device"):
                     v = pb["device"].get("volume_percent")
@@ -1765,6 +2039,7 @@ def main():
                 if not text:
                     log(f"No command heard. (heard: \"{heard}\")")
                 else:
+                    before_command(text)
                     set_vol = handle(text, spot, ducked_from)
             except Exception as e:
                 log(f"Error: {e}")
@@ -1775,6 +2050,8 @@ def main():
                         spot.set_volume(ducked_from)
                     except Exception:
                         pass
+                if DUCKER:
+                    DUCKER.paused = False
 
             wake.reset()
             mic.flush()
