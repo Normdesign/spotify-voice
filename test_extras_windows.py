@@ -5,6 +5,7 @@ open(os.path.join(d, ".env"), "w").write(f"SPOTIPY_CLIENT_ID={'0' * 32}\nTHEME=l
 open(os.path.join(d, "app_music.json"), "w").write('[{"exe":"Notepad.exe","name":"Notepad","music":"the album Octane"}]')
 ran = []
 sv = types.ModuleType("spotify_voice"); sv.STOP = threading.Event(); sv.submit = ran.append; sv.start_ducker = sv.stop_ducker = lambda: None
+sv.extras = types.SimpleNamespace()
 def main(): sv.log("Signed in to Spotify as Norm"); sv.STOP.wait()
 sv.main = main; sys.modules["spotify_voice"] = sv
 import traceback
@@ -41,6 +42,7 @@ def step2(before):
     assert u.GetAncestor(u.WindowFromPoint(P(c.w.winfo_rootx() + 50, c.w.winfo_rooty() + 50)), 2) != top(c.w), "card blocks clicks"
     res["was open"] = "notepad.exe" in app.running_programs()
     print("watcher has looked:", a.app_watch.last_seen is not None, "| running:", a.running, "| notepad already open:", res["was open"], flush=True)
+    assert a.running, "engine stopped: the stand-in engine is missing something the app uses"
     res["proc"] = subprocess.Popen(["notepad.exe"]); res["t"] = time.time(); wait_open()
 def wait_open():
     t = time.time() - res["t"]
