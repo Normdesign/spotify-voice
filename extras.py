@@ -200,6 +200,12 @@ def find_by_words(said, songs, fetch=_fetch_words, limit=120):
                 return
             title = _norm(unique[i]["name"])
             found[i] = max(match_score(said, fetch(unique[i])), match_score(said, title) * 0.95)
+            if found[i] > 0.99:                       # an exact hit: only newer songs could still beat it
+                for j in [j for j in list(todo) if j > i]:
+                    try:
+                        todo.remove(j)
+                    except ValueError:
+                        pass
     crew = [threading.Thread(target=work, daemon=True) for _ in range(8)]
     [c.start() for c in crew]
     [c.join(max(0.1, stop_at - time.time() + 9)) for c in crew]
@@ -375,6 +381,7 @@ def handle(c, spot, sv):
         m = rx.fullmatch(c)
         if m:
             sv.log(f"Looking for a recent song with \u201c{m.group('words')}\u201d\u2026")
+            sv.speak("One second.")
             song, looked = find_by_words(m.group("words"), recent_plays(sp)), True
             break
     if not looked:

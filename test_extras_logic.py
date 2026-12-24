@@ -32,11 +32,11 @@ def go(t, voice=True):
     sv.handle(sv.text_after_wake("Hey Jarvis, " + t, "hey jarvis"), Spot(), None); sv.BY_VOICE = False
     print(f"  {t:62} {did} {said}"); return did, said
 def plays(t, k): d, _ = go(t); assert d == [("start_playback", ["spotify:track:" + k])], t
-def tells(t, k): d, s = go(t); assert not d and SONGS[k][0] in s[0] and cards, t
+def tells(t, k): d, s = go(t); assert not d and SONGS[k][0] in s[-1] and cards, t
 def leaves(t): d, s = go(t); assert not any("Found it" in q or "That was" in q or "couldn't find that in" in q for q in s), t
 print("BY WORDS"); plays("play the one that goes running through the midnight traffic", "b"); plays("Play the song that goes something something midnight traffic lights", "b")
 plays("play that song from earlier with glass garden in it", "c"); tells("What was that song that goes nobody calls my name?", "a"); tells("what's the song that went the city falls asleep", "d")
-plays("play the one that says meet me in the glass gardens when the mornin", "c"); d, s = go("play the one that goes purple elephants dancing slowly"); assert "couldn't find" in s[0]
+plays("play the one that says meet me in the glass gardens when the mornin", "c"); d, s = go("play the one that goes purple elephants dancing slowly"); assert "couldn't find" in s[-1]
 print("BY TIME"); tells("What was the song an hour ago?", "a"); plays("play the song from about two hours ago", "b"); tells("what was playing 25 minutes ago", "c"); tells("what was the last song", "c"); d, s = go("what was the song 12 hours ago"); assert "couldn't" in s[0]
 print("LEFT ALONE"); [leaves(t) for t in ["play the one by nova kid", "play the last song", "play Wrapped Around Your Finger", "play my gym playlist", "what's playing", "what's the capital of France", "skip", "play that goes hard", "play my songs", "save this song"]]
 print("MY SONG"); d, s = go("play my song"); assert "haven't picked" in s[0]; go("make this my song"); plays("play my song", "d"); plays("play my hype song", "d"); x.set_my_song(query="Octane by Don Toliver"); d, s = go("play my song"); assert d[0][0] == "find"

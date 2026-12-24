@@ -20,5 +20,5 @@ from nacl.public import PrivateKey
 key = PrivateKey.generate(); x.MAKER_KEY = base64.b64encode(bytes(key.public_key)).decode(); x.MAILBOX = "https://ntfy.sh/svtest-" + uuid.uuid4().hex
 x.queue_report("Test report: skip stopped working \u2764", "Sam", "1.9", ["line one", "line two"]); assert x.send_reports() == 0, "didn't send"
 open(x._path("reports_key.txt"), "w").write(base64.b64encode(bytes(key)).decode()); time.sleep(3)
-new = x.collect_reports(); print("report arrived:", new and {k: new[0][k] for k in ("from", "text", "version", "log")}); assert len(new) == 1
+new = x.collect_reports(); print("report arrived:", ascii(new and {k: new[0][k] for k in ("from", "text", "version", "log")})); assert len(new) == 1
 time.sleep(3); x.send_reports(); assert x._load("reports_out.json", 1) == [], "receipt never came back"; print("receipt came back\nALL OK")
