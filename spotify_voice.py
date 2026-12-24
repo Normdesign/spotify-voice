@@ -33,6 +33,16 @@ load_dotenv(_env if os.path.exists(_env) else None, override=True)
 STOP = threading.Event()        # set by the app's Stop button
 
 
+INBOX = queue.Queue()           # typed commands and keybinds from the app
+
+
+def submit(text):
+    """Run a command as if it had been spoken (used by the type box and keybinds)."""
+    text = (text or "").strip()
+    if text:
+        INBOX.put(text)
+
+
 class Stopped(Exception):
     pass
 
@@ -856,6 +866,12 @@ def handle(cmd, spot, ducked_from, depth=0):
     # --- play something specific
     m = re.match(r"(?:play|put on|throw on|start) (.+)", c)
     if not m:
+        if os.getenv("CLAUDE_FALLBACK", "false").lower() == "true":
+            # anything it can't do goes to Claude as a new chat (only on when CLAUDE_FALLBACK=true)
+            log(f"Asking Claude: {cmd}")
+            speak("Asking Claude.")
+            claude_new_chat(cmd.strip())
+            return False
         speak("Not sure what to do with that.")
         return False
     what = m.group(1).strip()
@@ -1525,9 +1541,20 @@ def main():
     recent = collections.deque(maxlen=int(2.5 * SAMPLE_RATE / CHUNK))   # last 2.5 s of audio
     log(f"Ready. Say \"{pretty}\" then your command.")
 
+    def run_typed(text):
+        try:
+            handle(text, spot, None)
+        except Exception as e:
+            log(f"Error: {e}")
+
     try:
         while True:
             f = mic.frame()
+            while not INBOX.empty():
+                try:
+                    run_typed(INBOX.get_nowait())
+                except queue.Empty:
+                    break
             recent.append(f)
             if not wake.heard(f):
                 continue

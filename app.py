@@ -276,6 +276,7 @@ class App:
         self.tray = None
         self._tray_tip_shown = False
         root.after(500, self._start_tray)
+        root.after(600, self.apply_keybinds)
         root.after(100, self._pump)
         root.after(4000, self.check_updates)
 
@@ -323,6 +324,13 @@ class App:
         self.action = ctk.CTkLabel(card, text="", font=(FONT, 13), text_color=GREEN,
                                    wraplength=360, justify="left", anchor="w")
         self.action.pack(anchor="w", fill="x", padx=18, pady=(2, 14))
+
+        # type a command instead of saying it
+        self.type_box = ctk.CTkEntry(r, placeholder_text="Type a command, then press Enter", height=42,
+                                     corner_radius=12, border_width=0, fg_color=CARD, text_color=FG,
+                                     placeholder_text_color=MUTED, font=(FONT, 14))
+        self.type_box.pack(fill="x", padx=24, pady=(10, 0))
+        self.type_box.bind("<Return>", lambda e: self._typed())
 
         # buttons
         row = ctk.CTkFrame(r, fg_color="transparent")
@@ -645,6 +653,27 @@ class App:
     def open_settings(self):
         SettingsWindow(self)
 
+    # ---------------------------------------------------------- typed commands + keybinds
+    def _typed(self):
+        text = self.type_box.get().strip()
+        if text:
+            self.type_box.delete(0, "end")
+            self.run_command(text)
+            self.root.focus()
+
+    def run_command(self, text):
+        if not self.running or self.engine is None:
+            self.heard.configure(text=text)
+            self.action.configure(text="Start listening first, then try again.")
+            return
+        self.engine.submit(text)
+
+    def apply_keybinds(self):
+        if not hasattr(self, "hotkeys"):
+            self.hotkeys = Hotkeys(lambda cmd: self.root.after(0, lambda: self.run_command(cmd)),
+                                   lambda msg: self.q.put(time.strftime("[%H:%M:%S] ") + msg))
+        self.hotkeys.apply(read_keybinds())
+
     # ---------------------------------------------------------- tray (keeps running when closed)
     def _start_tray(self):
         try:
@@ -701,6 +730,10 @@ class App:
         except Exception:
             pass
         try:
+            self.hotkeys.stop()
+        except Exception:
+            pass
+        try:
             if self.engine:
                 self.engine.STOP.set()
         except Exception:
@@ -748,6 +781,216 @@ def write_custom(items):
     import json
     with open(CUSTOM_PATH, "w", encoding="utf-8") as f:
         json.dump(items, f, indent=2)
+
+
+# ------------------------------------------------------------------ keybinds
+KEYBINDS_PATH = os.path.join(DATA_DIR, "keybinds.json")
+MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
+
+
+def read_keybinds():
+    import json
+    try:
+        with open(KEYBINDS_PATH, encoding="utf-8") as f:
+            return [d for d in json.load(f) if isinstance(d, dict) and d.get("vk") and d.get("command")]
+    except Exception:
+        return []
+
+
+def write_keybinds(items):
+    import json
+    with open(KEYBINDS_PATH, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2)
+
+
+class Hotkeys:
+    """System-wide keyboard shortcuts (work even when the app is hidden or you're in a game)."""
+
+    def __init__(self, on_fire, on_log):
+        self.on_fire, self.on_log = on_fire, on_log
+        self.tid = None
+        self.thread = None
+
+    def stop(self):
+        if self.thread and self.tid:
+            import ctypes
+            ctypes.windll.user32.PostThreadMessageW(self.tid, 0x0012, 0, 0)    # WM_QUIT
+            self.thread.join(timeout=2)
+        self.thread = self.tid = None
+
+    def apply(self, binds):
+        self.stop()
+        if not binds or not sys.platform.startswith("win"):
+            return
+        ready = threading.Event()
+
+        def run():
+            import ctypes
+            from ctypes import wintypes
+            u32, k32 = ctypes.windll.user32, ctypes.windll.kernel32
+            self.tid = k32.GetCurrentThreadId()
+            cmds = {}
+            for i, b in enumerate(binds, start=1):
+                if u32.RegisterHotKey(None, i, int(b.get("mods", 0)) | MOD_NOREPEAT, int(b["vk"])):
+                    cmds[i] = b["command"]
+                else:
+                    self.on_log(f"Keybind {b.get('keys')} is already used by another app, so it won't work.")
+            ready.set()
+            msg = wintypes.MSG()
+            while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312 and msg.wParam in cmds:        # WM_HOTKEY
+                    self.on_fire(cmds[msg.wParam])
+            for i in cmds:
+                u32.UnregisterHotKey(None, i)
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        ready.wait(2)
+
+
+MOD_KEYS = {"Control_L": MOD_CTRL, "Control_R": MOD_CTRL, "Alt_L": MOD_ALT, "Alt_R": MOD_ALT,
+            "Shift_L": MOD_SHIFT, "Shift_R": MOD_SHIFT, "Win_L": MOD_WIN, "Win_R": MOD_WIN,
+            "Super_L": MOD_WIN, "Super_R": MOD_WIN}
+KEY_NAMES = {"Prior": "Page Up", "Next": "Page Down", "Return": "Enter", "Escape": "Esc",
+             "space": "Space", "BackSpace": "Backspace", "grave": "`", "minus": "-", "equal": "=",
+             "bracketleft": "[", "bracketright": "]", "semicolon": ";", "apostrophe": "'",
+             "comma": ",", "period": ".", "slash": "/", "backslash": "\\"}
+
+
+def keys_label(mods, keysym):
+    parts = [n for bit, n in ((MOD_CTRL, "Ctrl"), (MOD_ALT, "Alt"), (MOD_SHIFT, "Shift"), (MOD_WIN, "Win"))
+             if mods & bit]
+    name = KEY_NAMES.get(keysym, keysym)
+    parts.append(name.upper() if len(name) == 1 else name)
+    return " + ".join(parts)
+
+
+class KeybindsWindow:
+    """Press a key combo anywhere on the PC to run a command."""
+
+    def __init__(self, app):
+        self.app = app
+        self.capture = None        # (mods, vk, label) while recording
+        self.held = 0
+        w = self.win = ctk.CTkToplevel(app.root, fg_color=BG)
+        w.title("Keybinds")
+        w.geometry("430x700")
+        w.after(200, w.lift)
+        ctk.CTkLabel(w, text="Keybinds", font=(FONT, 30, "bold"), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=24, pady=(26, 0))
+        ctk.CTkLabel(w, text="Press the keys anywhere, even in a game, to run a command. "
+                             "Works with any command you can say, including your custom ones.",
+                     font=(FONT, 13), text_color=MUTED, anchor="w", wraplength=380,
+                     justify="left").pack(anchor="w", padx=24, pady=(0, 4))
+        self.body = ctk.CTkScrollableFrame(w, fg_color="transparent")
+        self.body.pack(fill="both", expand=True, padx=10, pady=(0, 14))
+        w.bind("<KeyPress>", self._key_down)
+        w.bind("<KeyRelease>", self._key_up)
+        self.render()
+
+    def render(self):
+        for c in self.body.winfo_children():
+            c.destroy()
+        b = self.body
+        items = read_keybinds()
+        ctk.CTkLabel(b, text="YOUR KEYBINDS", font=(FONT, 11), text_color=MUTED,
+                     anchor="w").pack(anchor="w", padx=30, pady=(14, 4))
+        g = ctk.CTkFrame(b, fg_color=CARD, corner_radius=14)
+        g.pack(fill="x", padx=14)
+        if not items:
+            ctk.CTkLabel(g, text="None yet. Make one below.", font=(FONT, 14), text_color=MUTED,
+                         anchor="w").pack(anchor="w", padx=16, pady=14)
+        for i, item in enumerate(items):
+            if i:
+                tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+            f = ctk.CTkFrame(g, fg_color="transparent")
+            f.pack(fill="x", padx=16, pady=9)
+            t = ctk.CTkFrame(f, fg_color="transparent")
+            t.pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(t, text=item.get("keys", ""), font=(FONT, 15, "bold"), text_color=FG,
+                         anchor="w").pack(anchor="w")
+            ctk.CTkLabel(t, text=f'Runs "{item["command"]}"', font=(FONT, 12), text_color=MUTED,
+                         anchor="w", wraplength=270, justify="left").pack(anchor="w")
+            d = ctk.CTkLabel(f, text="Delete", font=(FONT, 14), text_color=RED, cursor="hand2")
+            d.pack(side="right")
+            d.bind("<Button-1>", lambda e, idx=i: self.delete(idx))
+
+        ctk.CTkLabel(b, text="NEW KEYBIND", font=(FONT, 11), text_color=MUTED,
+                     anchor="w").pack(anchor="w", padx=30, pady=(22, 4))
+        g = ctk.CTkFrame(b, fg_color=CARD, corner_radius=14)
+        g.pack(fill="x", padx=14)
+        row = ctk.CTkFrame(g, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=(12, 4))
+        ctk.CTkLabel(row, text="Keys", font=(FONT, 15), text_color=FG).pack(side="left")
+        self.keys_btn = ctk.CTkButton(row, text="Click, then press keys", width=200, height=34,
+                                      corner_radius=8, fg_color=CARD2, hover_color=LINE, text_color=BLUE,
+                                      font=(FONT, 13), command=self._record)
+        self.keys_btn.pack(side="right")
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0), pady=(8, 0))
+        ctk.CTkLabel(g, text="Runs this command", font=(FONT, 15), text_color=FG,
+                     anchor="w").pack(anchor="w", padx=16, pady=(10, 4))
+        self.cmd_entry = ctk.CTkEntry(g, placeholder_text="e.g. skip, volume up 10, play my gym playlist",
+                                      fg_color=CARD2, border_width=0, corner_radius=8, height=36,
+                                      font=(FONT, 13), text_color=FG, placeholder_text_color=MUTED)
+        self.cmd_entry.pack(fill="x", padx=16, pady=(0, 14))
+        self.msg = ctk.CTkLabel(b, text="", font=(FONT, 13), text_color=AMBER, wraplength=360, justify="left")
+        self.msg.pack(anchor="w", padx=30, pady=(8, 0))
+        ctk.CTkButton(b, text="Add keybind", height=46, corner_radius=14, font=(FONT, 15, "bold"),
+                      fg_color=GREEN, hover_color=GREEN_DK, text_color="#ffffff",
+                      command=self.add).pack(fill="x", padx=14, pady=(8, 10))
+        ctk.CTkLabel(b, text="Tip: use a combo with Ctrl, Alt or Win (like Ctrl + Alt + Right) "
+                             "so it doesn't clash with your game.", font=(FONT, 12), text_color=MUTED,
+                     wraplength=330, justify="left").pack(anchor="w", padx=30)
+
+    def _record(self):
+        self.capture = None
+        self.recording = True
+        self.held = 0
+        self.keys_btn.configure(text="Press your keys…", text_color=AMBER)
+        self.win.focus_force()
+
+    def _key_down(self, e):
+        if not getattr(self, "recording", False):
+            return
+        if e.keysym in MOD_KEYS:
+            self.held |= MOD_KEYS[e.keysym]
+            return "break"
+        vk = e.keycode if sys.platform.startswith("win") else 0
+        if not vk:
+            return
+        self.capture = (self.held, vk, keys_label(self.held, e.keysym))
+        self.recording = False
+        self.keys_btn.configure(text=self.capture[2], text_color=FG)
+        return "break"
+
+    def _key_up(self, e):
+        if e.keysym in MOD_KEYS:
+            self.held &= ~MOD_KEYS[e.keysym]
+
+    def add(self):
+        cmd = self.cmd_entry.get().strip()
+        if not self.capture:
+            self.msg.configure(text="Click the keys button, then press your key combo.")
+            return
+        if not cmd:
+            self.msg.configure(text="Type the command it should run.")
+            return
+        items = [i for i in read_keybinds() if not (i["vk"] == self.capture[1] and
+                                                    i.get("mods", 0) == self.capture[0])]
+        items.append({"keys": self.capture[2], "mods": self.capture[0], "vk": self.capture[1],
+                      "command": cmd})
+        write_keybinds(items)
+        self.app.apply_keybinds()
+        self.capture = None
+        self.render()
+
+    def delete(self, idx):
+        items = read_keybinds()
+        if 0 <= idx < len(items):
+            items.pop(idx)
+            write_keybinds(items)
+            self.app.apply_keybinds()
+        self.render()
 
 
 class CustomCommandsWindow:
@@ -1207,6 +1450,13 @@ class SettingsWindow:
         arrow.pack(side="right")
         for wdg in (cr, arrow) + tuple(cr.winfo_children()):
             wdg.bind("<Button-1>", lambda e: CustomCommandsWindow(app))
+        tk.Frame(g, bg=LINE, height=1).pack(fill="x", padx=(16, 0))
+        kr = row(g, "Keybinds")
+        karrow = ctk.CTkLabel(kr, text=f"{len(read_keybinds())}  ›", font=(FONT, 15), text_color=MUTED,
+                              cursor="hand2")
+        karrow.pack(side="right")
+        for wdg in (kr, karrow) + tuple(kr.winfo_children()):
+            wdg.bind("<Button-1>", lambda e: KeybindsWindow(app))
 
         # startup
         g = group("GENERAL", f"Keep running: closing the window hides it by the clock and it keeps listening. "
