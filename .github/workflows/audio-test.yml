@@ -21,6 +21,7 @@ jobs:
       - name: Virtual sound card
         uses: LABSN/sound-ci-helpers@19599c3a177e6420c061a473b5aa63d1bc73c925
       - run: pip install -r requirements.txt
+      - run: python test_phrases.py
       - run: python test_duck_logic.py
       - run: python test_duck_windows.py
       - run: python test_extras_logic.py
