@@ -1,0 +1,15 @@
+# personal settings and logins - never commit these
+.env
+.spotify_cache
+custom_commands.json
+
+# build output and downloads
+.venv/
+.buildenv/
+build/
+dist/
+models/
+__pycache__/
+*.spec
+*.exe
+*.zip
