@@ -1,4 +1,4 @@
-"""Extras for Spotify Voice: finding a song you half remember, "play my song", Voice Wrapped and bug reports.
+"""Extras for Spotify Voice: finding a song you half remember, "play my song", Voice Wrapped, closing apps and bug reports.
 
 Everything about your listening and commands stays in this PC's app folder. The two things that leave it:
   - finding a song by its words looks up your recent songs' titles on lrclib.net, only when you ask
@@ -351,6 +351,8 @@ on_wrapped = None                  # the app sets this to open the Wrapped windo
 def handle(c, spot, sv):
     """Returns True if the command was one of these."""
     sp = spot.sp
+    if close_app(c, sv):
+        return True
     if SET_MINE.fullmatch(c):
         item = (sp.current_playback() or {}).get("item")
         if not item or not item["uri"].startswith("spotify:track:"):
@@ -409,6 +411,212 @@ def handle(c, spot, sv):
         except Exception:
             pass
         sv.speak(f"That was {title}, by {song['artist'].split(',')[0]}.", force=True)
+    return True
+
+
+# ------------------------------------------------------------------ closing apps
+# "close Discord" is the same as pressing its X, so apps can still ask about unsaved work.
+# "force close Discord" ends it, for apps that are stuck or that hide by the clock.
+CLOSE = re.compile(r"(?:(?P<force>force (?:close|quit|stop)|kill|end task)|close(?: out)?(?: of)?|quit(?: out of)?|exit(?: out of)?|shut down)"
+                   r" (?:the |my |down )?(?P<app>.+?)(?: (?:app|application|program|for me|please|now|right now))*")
+_THIS_APP = re.compile(r"(?:this|current|open)(?: (?:app|application|program|window|game|one))?|(?:app|window|program|game)")
+_EVERYTHING = re.compile(r"(?:all|every)\b.*|everything")
+_NOT_AN_APP = re.compile(r"(?:to|playing|shuffl\w+|loop\w*|repeat\w*|talking|listening)\b.*|(?:it|that|(?:this |that )?(?:song|track|music|playlist|album|sound|volume|noise|vibe|beat)s?)")
+_SAID_AS = {"google chrome": "chrome", "edge": "msedge", "microsoft edge": "msedge", "word": "winword", "microsoft word": "winword",
+            "excel": "excel", "powerpoint": "powerpnt", "power point": "powerpnt", "vs code": "code", "visual studio code": "code",
+            "obs": "obs64", "obs studio": "obs64", "epic games": "epicgameslauncher", "epic games launcher": "epicgameslauncher",
+            "epic": "epicgameslauncher", "task manager": "taskmgr", "paint": "mspaint", "calculator": "calculatorapp",
+            "file explorer": "file explorer", "explorer": "file explorer", "files": "file explorer"}
+_BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "vivaldi.exe", "arc.exe"}
+_SHELL = {"explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe",
+          "lockapp.exe", "sihost.exe", "ctfmon.exe", "dwm.exe", "csrss.exe", "winlogon.exe", "spotify voice.exe"}
+Win = collections.namedtuple("Win", "h pid exe title label")       # label: the app's own full name, like "Google Chrome"
+_flat = lambda t: re.sub(r"[^a-z0-9]", "", t.lower())
+
+
+def app_score(said, w):
+    """How well a window fits the name that was said, 0 to 1."""
+    said = said.lower().strip()
+    names = {w.exe.lower().removesuffix(".exe"), w.label}
+    if w.exe.lower() not in _BROWSERS | {"explorer.exe"}:           # a browser tab called Discord isn't Discord
+        names |= {w.title, re.split(r" [-\u2013\u2014|] ", w.title)[-1]}
+    names = {_flat(n) for n in names} - {""}
+    best = 0.0
+    for want in {_flat(said), _flat(_SAID_AS.get(said, said))} - {""}:
+        for n in names:
+            best = max(best, difflib.SequenceMatcher(None, want, n).ratio())
+            if len(want) >= 4 and n.startswith(want):                # "rocket league" -> "Rocket League (64-bit, DX11)"
+                best = max(best, .93)
+    return best
+
+
+def pick_windows(said, windows):
+    """All windows of the one app that fits best."""
+    top = max(((app_score(said, w), w) for w in windows), key=lambda x: x[0], default=(0, None))
+    if top[0] < .8:
+        return []
+    w = top[1]
+    if w.exe.lower() == "applicationframehost.exe":                  # Store apps share this one
+        return [o for o in windows if o.exe.lower() == w.exe.lower() and o.title == w.title]
+    return [o for o in windows if o.exe.lower() == w.exe.lower()]
+
+
+class _Desktop:
+    """The real Windows side of it."""
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes as w
+        self.c, self.w, self.u = ctypes, w, ctypes.WinDLL("user32", use_last_error=True)
+        self.u.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+        self.u.GetForegroundWindow.restype = w.HWND
+        for f in ("IsWindow", "IsWindowVisible", "GetWindowTextLengthW"):
+            getattr(self.u, f).argtypes = [w.HWND]
+        self.u.GetWindowThreadProcessId.argtypes = [w.HWND, self.c.POINTER(w.DWORD)]
+        self.u.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, self.c.c_int]
+        self.u.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, self.c.c_int]
+        self.labels = {}
+
+    def _label(self, path):
+        """The name in the program's details, like 'Google Chrome' for chrome.exe."""
+        if path not in self.labels:
+            name = ""
+            try:
+                c, v = self.c, self.c.WinDLL("version")
+                n = v.GetFileVersionInfoSizeW(path, None)
+                buf = c.create_string_buffer(n)
+                p, size = c.c_void_p(), c.c_uint()
+                if n and v.GetFileVersionInfoW(path, 0, n, buf) and v.VerQueryValueW(
+                        buf, "\\VarFileInfo\\Translation", c.byref(p), c.byref(size)) and size.value >= 4:
+                    lang, page = c.cast(p, c.POINTER(c.c_ushort))[0:2]
+                    if v.VerQueryValueW(buf, f"\\StringFileInfo\\{lang:04x}{page:04x}\\FileDescription", c.byref(p), c.byref(size)):
+                        name = c.wstring_at(p.value)
+            except Exception:
+                pass
+            self.labels[path] = name
+        return self.labels[path]
+
+    def windows(self):
+        import psutil
+        c, w, u, found = self.c, self.w, self.u, []
+
+        @c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        def each(h, _):
+            try:
+                n = u.GetWindowTextLengthW(h)
+                if u.IsWindowVisible(h) and n:
+                    title, cls, pid = c.create_unicode_buffer(n + 1), c.create_unicode_buffer(80), w.DWORD()
+                    u.GetWindowTextW(h, title, n + 1)
+                    u.GetClassNameW(h, cls, 80)
+                    u.GetWindowThreadProcessId(h, c.byref(pid))
+                    p = psutil.Process(pid.value)
+                    exe, label = p.name(), ""
+                    if exe.lower() == "explorer.exe" and cls.value == "CabinetWClass":
+                        label = "File Explorer"                      # folder windows only, never the desktop or taskbar
+                    elif exe.lower() in _SHELL or pid.value == os.getpid():
+                        return True
+                    else:
+                        try:
+                            label = self._label(p.exe())
+                        except Exception:
+                            pass
+                    found.append(Win(h, pid.value, exe, title.value, label))
+            except Exception:
+                pass
+            return True
+        u.EnumWindows(each, 0)
+        return found
+
+    def front(self):
+        h = self.u.GetForegroundWindow()
+        return next((x for x in self.windows() if x.h == h), None)
+
+    def ask_to_close(self, win):
+        """Returns False if Windows doesn't allow it (the app runs as administrator)."""
+        self.c.set_last_error(0)
+        return bool(self.u.PostMessageW(win.h, 0x0010, 0, 0))        # WM_CLOSE, what the X sends
+
+    def showing(self, win):
+        return bool(self.u.IsWindow(win.h) and self.u.IsWindowVisible(win.h))
+
+    def running(self):
+        """{exe: [process]} for this person's own programs, for force close."""
+        import psutil
+        me, sysdir, out = psutil.Process().username(), os.environ.get("SystemRoot", r"C:\Windows").lower(), {}
+        for p in psutil.process_iter(["name", "exe", "username"]):
+            i = p.info
+            if i["username"] == me and i["exe"] and not i["exe"].lower().startswith(sysdir) and i["name"].lower() not in _SHELL:
+                out.setdefault(i["name"], []).append(p)
+        return out
+
+    def end(self, procs):
+        import psutil
+        for p in procs:
+            try:
+                p.kill()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                return False
+        return True
+
+
+def _app_name(w):
+    if w.exe.lower() == "applicationframehost.exe":
+        return w.title
+    return w.label if 0 < len(w.label) <= 30 else re.sub(r"(?<=[a-z])(?=[A-Z])", " ", re.sub(r"\.exe$", "", w.exe, flags=re.I))
+
+
+def close_app(c, sv, desk=None, wait=2.5):
+    """Returns True if the command was about closing something."""
+    m = CLOSE.fullmatch(c)
+    if not m or _NOT_AN_APP.fullmatch(m["app"]):
+        return False
+    said = m["app"]
+    if _EVERYTHING.fullmatch(said):
+        sv.speak("I only close one app at a time. Which one?", force=True)
+        return True
+    if re.fullmatch(r"(?:the )?(?:computer|pc|laptop|windows|desktop)", said):
+        sv.speak("I don't turn the PC off.", force=True)
+        return True
+    if desk is None:
+        if os.name != "nt":
+            return False
+        desk = _Desktop()
+    if _THIS_APP.fullmatch(said):
+        w = desk.front()
+        if not w:
+            sv.speak("Which app? Say its name.", force=True)
+            return True
+        wins = [w]
+    else:
+        wins = pick_windows(said, desk.windows())
+    if m["force"]:
+        apps = desk.running()
+        exe = wins[0].exe if wins else max(apps, key=lambda e: app_score(said, Win(0, 0, e, "", "")), default="")
+        if not wins and (not exe or app_score(said, Win(0, 0, exe, "", "")) < .85):
+            sv.speak(f"I don't see {said.title()} running.", force=True)
+            return True
+        name = _app_name(wins[0]) if wins else _app_name(Win(0, 0, exe, "", ""))
+        procs = apps.get(exe)
+        if not procs or not desk.end(procs):
+            sv.speak(f"Windows won't let me end {name}.", force=True)
+        else:
+            sv.speak(f"{name} is closed.")
+        return True
+    if not wins:
+        sv.speak(f"I don't see {said.title()} open.", force=True)
+        return True
+    name = _app_name(wins[0])
+    if not all([desk.ask_to_close(w) for w in wins]):
+        sv.speak(f"Windows won't let me close {name}. It's running as administrator.", force=True)
+        return True
+    end = time.time() + wait
+    while time.time() < end and any(desk.showing(w) for w in wins):
+        time.sleep(.1)
+    if any(desk.showing(w) for w in wins):
+        sv.speak(f"{name} is still open. It may be asking you something.", force=True)
+    else:
+        sv.speak(f"Closed {name}.")
     return True
 
 

@@ -765,6 +765,8 @@ class App:
                            ("Name it", "add “called [name]”")]),
             ("OTHER", [("What's playing", "what's playing? · what song is this? (always answers out loud)"),
                        ("Save it", "save this · add this to my [name] playlist"), ("Queue", "queue [song]")]),
+            ("APPS", [("Close an app", "close Discord · close this window"),
+                      ("If it's stuck", "force close [app] (doesn't ask about unsaved work)")]),
             ("REMEMBER", [("By the words", "play the one that goes [a bit you remember]"),
                           ("By the time", "what was the song an hour ago?"),
                           ("Your song", "make this my song · play my song"),

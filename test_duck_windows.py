@@ -37,5 +37,18 @@ if not getattr(sys, "frozen", False) and __name__ == "__main__":
     talk("off"); time.sleep(3.5); check("quiet again", .8)
     talk("on"); time.sleep(1.2); check("talking again", .24)
     d.quit.set(); time.sleep(.5); check("app closed mid-sentence", .8)
+    # a long evening in a minute: people talk on and off, sounds are looked up again and again, speech runs alongside
+    from comtypes import client; import comtypes, gc
+    busy = [True]
+    def other():
+        comtypes.CoInitialize()
+        while busy[0]: AudioUtilities.GetAllSessions(); gc.collect(); time.sleep(.05)
+    threading.Thread(target=other, daemon=True).start()
+    d = sv.TalkDucker(30); real = sv._WinAudio(); real.refresh(); n = [0]
+    d.audio = real; plain = d.step
+    def step(): n[0] += 1; real.refresh(); plain()
+    d.step = step; sv.DUCKER = d; threading.Thread(target=d.run, daemon=True).start(); threading.Thread(target=sv._watch_ducker, daemon=True).start()
+    for i in range(15): talk("on"); time.sleep(1.5); talk("off"); time.sleep(2.5)
+    time.sleep(3); assert sv.DUCKER is d, "it locked up"; print(f"{n[0]} rounds without locking up"); check("after a long evening", .8); busy[0] = False; d.quit.set()
     for p in procs.values(): p.kill()
     print("ALL OK"); os._exit(0)

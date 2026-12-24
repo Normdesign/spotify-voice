@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 # Where settings, the Spotify login and hand-downloaded models live.
 # The app sets SV_DATA_DIR (AppData); the run.bat version uses this folder.
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.getenv("SV_DATA_DIR") or HERE
 os.makedirs(DATA_DIR, exist_ok=True)
 _env = os.path.join(DATA_DIR, ".env")
@@ -578,9 +578,10 @@ def load_custom():
 def _match_custom(c):
     """Returns (item, rest): rest is whatever was said after the phrase."""
     best, best_score, best_rest = None, 0.0, ""
+    closing = re.compile(r"(?:force )?(?:close|quit|exit|kill|shut down|stop)\b")
     for item in load_custom():
         p = clean(item["phrase"])
-        if not p:
+        if not p or bool(closing.match(p)) != bool(closing.match(c)):    # "close rocket league" isn't "open rocket league"
             continue
         if c == p:
             return item, ""
@@ -962,10 +963,23 @@ class TalkDucker:
         self.last_set = None
         self.loud_for, self.last_loud = 0.0, -99.0
         self.ignore_until_quiet = False
-        self.paused = False               # a voice command is running: leave the volume alone
+        self._paused_until = -99.0        # see paused
+        self.beat = time.monotonic() + 30 # last sign of life, for the watchdog (starting up can be slow)
         self.restore_now = False          # ask the thread to put the volume straight back
         self.quit = threading.Event()
         self.note = os.path.join(DATA_DIR, "music_volume.txt")
+
+    # True while a voice command is running, so the volume is left alone. It runs out by itself: a command
+    # that never finishes must not leave the music stuck.
+    PAUSE_LIMIT = 20
+
+    @property
+    def paused(self):
+        return self.clock() < self._paused_until
+
+    @paused.setter
+    def paused(self, on):
+        self._paused_until = self.clock() + self.PAUSE_LIMIT if on else -99.0
 
     # Windows remembers each app's volume, so if this app is closed mid-sentence Spotify would stay
     # quiet. The real volume is written down while it's lowered, and put back on the next start.
@@ -1039,15 +1053,18 @@ class TalkDucker:
             self._remember(None)
 
     def run(self):
+        self.thread_id = threading.get_ident()
         try:
             self.audio = self.audio or _WinAudio()
             self.audio.refresh()
         except Exception as e:
             log(f"Lowering music while people talk isn't available ({e.__class__.__name__}: {e})")
+            self.beat = None
             return
         self.recover()
-        refreshed = time.monotonic()
+        refreshed, told = time.monotonic(), False
         while not self.quit.wait(self.TICK):
+            self.beat = time.monotonic()
             try:
                 if time.monotonic() - refreshed > 3:           # apps open and close, calls start and end
                     self.audio.refresh()
@@ -1057,12 +1074,50 @@ class TalkDucker:
                 if self.restore_now:
                     self.restore()
                 self.step()
-            except Exception:
-                time.sleep(1)
+            except Exception as e:
+                if not told:
+                    log(f"Lowering music hit a problem, trying again ({e.__class__.__name__}: {e})")
+                    told = True
+                self.quit.wait(1)
+        self.beat = None                                      # ended on purpose
         self.restore()
 
 
 DUCKER = None
+
+
+def _note_stuck(d):
+    """Write down where it got stuck, so the cause can be found."""
+    try:
+        import traceback
+        frame = sys._current_frames().get(getattr(d, "thread_id", None))
+        with open(os.path.join(DATA_DIR, "lowering_stuck.txt"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S\n") + "".join(traceback.format_stack(frame) if frame else ["thread ended\n"]) + "\n")
+    except Exception:
+        pass
+
+
+def _watch_ducker(every=2.0, make=None, limit=5):
+    """If the part that lowers the music locks up, start a fresh one. The volume to go back to is in
+    music_volume.txt, so the new one puts it right."""
+    global DUCKER
+    stale = replaced = 0
+    while replaced < limit:
+        time.sleep(every)
+        d = DUCKER
+        if d is None or d.quit.is_set() or d.beat is None:
+            return
+        # counted over several looks, so waking the PC from sleep doesn't trip it
+        stale = stale + 1 if time.monotonic() - d.beat > every * 3 else 0
+        if stale < 3:
+            continue
+        log("Lowering music got stuck, so it was started again.")
+        _note_stuck(d)
+        d.base = None                                         # if it ever wakes up, it leaves the volume alone
+        d.quit.set()
+        stale, replaced = 0, replaced + 1
+        DUCKER = make() if make else TalkDucker(round(d.level * 100))
+        threading.Thread(target=DUCKER.run, daemon=True).start()
 
 
 def start_ducker():
@@ -1071,6 +1126,7 @@ def start_ducker():
     if DUCKER is None and sys.platform.startswith("win") and os.getenv("DUCK_FOR_TALK", "true").lower() == "true":
         DUCKER = TalkDucker(int(float(os.getenv("DUCK_TALK_LEVEL", "30"))))
         threading.Thread(target=DUCKER.run, daemon=True).start()
+        threading.Thread(target=_watch_ducker, daemon=True).start()
 
 
 def stop_ducker():
@@ -1946,7 +2002,7 @@ def confirm_wake(whisper, audio_int16):
 
 HOTWORDS = ("Spotify, skip, next, pause, play, resume, continue, volume, louder, quieter, "
             "playlist, shuffle, previous, back, what's playing, save this, "
-            "my song, Wrapped, the one that goes")
+            "my song, Wrapped, the one that goes, close Discord, close Chrome")
 
 
 def claude_enabled():
@@ -1966,7 +2022,7 @@ _NEW_CHAT = re.compile(r"(?:(?:open|start|make|create|begin|give|get)(?: up)?(?:
 def fix_claude(c):
     """'open a new chat with quad' -> 'open a new chat with claude'. Only touches spots where
     the name makes sense, so songs like 'play cloud nine' are left alone."""
-    c = re.sub(rf"^((?:open|launch|ask|tell)(?: up)?) {_CLAUDE_ALIKE}\b", r"\1 claude", c)
+    c = re.sub(rf"^((?:open|launch|ask|tell|close|quit|exit|force close|force quit)(?: up)?) {_CLAUDE_ALIKE}\b", r"\1 claude", c)
     c = re.sub(rf"\bnew {_CLAUDE_ALIKE} (chat|conversation)\b", r"new claude \1", c)
     return re.sub(rf"\b(chat|conversation) (with|in|on) {_CLAUDE_ALIKE}(?= app$|$)", r"\1 \2 claude", c)
 

@@ -35,4 +35,21 @@ m, d, run = world(); run(1, .2); d2 = sv.TalkDucker(30, m); d2.recover(); near(m
 m, d, run = world(); d.paused = True; run(2, .3); near(m.vol, .8); d.paused = False; run(1, .3); near(m.vol, .24); print("waits for voice commands")
 m, d, run = world(); run(1, .2); d.restore(); near(m.vol, .8); print("restores on close")
 m, d, run = world(); m.vol = None; run(1, .3); m.vol = 0.0; run(1, .3); assert m.vol == 0; print("Spotify closed or muted is left alone")
+m, d, run = world(); run(1, .2); near(m.vol, .24); d.paused = True; run(10, 0); near(m.vol, .24); run(15, 0); near(m.vol, .8); print("a command that never ends doesn't leave it stuck")
+
+import threading, time
+class Hangs(Mixer):
+    """Locks up the moment it's asked to turn the music down, like a stuck Windows call."""
+    def __init__(s): super().__init__(); s.free = threading.Event(); s.table = ""
+    def refresh(s): pass
+    def set_music(s, v): s.free.wait(); s.vol = v
+said = []; sv.log = said.append
+first, second = Hangs(), Mixer(); second.refresh = lambda: None; second.vol = .24
+sv.DUCKER = old = sv.TalkDucker(30, first); old.beat = time.monotonic(); first.talk = .3
+threading.Thread(target=old.run, daemon=True).start()
+threading.Thread(target=lambda: sv._watch_ducker(.15, lambda: sv.TalkDucker(30, second)), daemon=True).start()
+time.sleep(3); assert sv.DUCKER is not old and any("stuck" in x for x in said), said
+near(second.vol, .8); second.talk = .3; time.sleep(1); near(second.vol, .24); second.talk = 0; time.sleep(3); near(second.vol, .8)
+note = open(os.path.join(sv.DATA_DIR, "lowering_stuck.txt")).read(); assert "set_music" in note, note
+first.free.set(); time.sleep(.3); assert len(said) == 1, said; sv.DUCKER.quit.set(); print("a lock-up is noticed, noted and replaced")
 print("ALL OK")
