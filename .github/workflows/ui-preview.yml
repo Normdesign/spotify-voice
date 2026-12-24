@@ -25,7 +25,8 @@ jobs:
         run: |
           reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v EnableTransparency /t REG_DWORD /d 1 /f
           mkdir shots -Force | Out-Null
-          python test_extras_windows.py 2>&1 | Tee-Object shots/extras.txt; if ($LASTEXITCODE) { "::error::extras test failed"; $bad = 1 }
+          cmd /c "python -u test_extras_windows.py > shots\extras.txt 2>&1"; $code = $LASTEXITCODE
+          Get-Content shots/extras.txt; "extras exit code: $code" | Tee-Object shots/extras_code.txt; if ($code -ne 0) { "::error::extras test failed"; $bad = 1 }
           foreach ($l in "0.0","0.5","1.0") { python test_ui_preview.py light $l settings }
           python test_ui_preview.py dark 0.5 settings
           python test_ui_preview.py light 0.5 extras
