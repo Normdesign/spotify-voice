@@ -39,7 +39,17 @@ def step2(before):
     res["card alpha"] = round(float(c.w.attributes("-alpha")), 2); assert res["card alpha"] > .9
     assert u.GetForegroundWindow() == before, "card took focus"
     assert u.GetAncestor(u.WindowFromPoint(P(c.w.winfo_rootx() + 50, c.w.winfo_rooty() + 50)), 2) != top(c.w), "card blocks clicks"
-    res["proc"] = subprocess.Popen(["notepad.exe"]); root.after(7000, step3)
+    res["was open"] = "notepad.exe" in app.running_programs()
+    print("watcher has looked:", a.app_watch.last_seen is not None, "| running:", a.running, "| notepad already open:", res["was open"], flush=True)
+    res["proc"] = subprocess.Popen(["notepad.exe"]); res["t"] = time.time(); wait_open()
+def wait_open():
+    t = time.time() - res["t"]
+    if ran or t > 30:
+        s = time.time(); names = app.running_programs()
+        print(f"reacted after {t:.1f}s: {ran} | notepad running: {'notepad.exe' in names} | exit code: {res['proc'].poll()} | one scan takes {time.time() - s:.2f}s", flush=True)
+        root.after(6000, step3)
+    else:
+        root.after(500, wait_open)
 def step3():
     print("step3()", flush=True)
     n = [0]; root.bind("<Configure>", lambda e: n.__setitem__(0, n[0] + 1), add="+"); root.geometry("+60+10")
@@ -53,7 +63,7 @@ def step4(n):
 def boom(*e):
     import traceback; traceback.print_exception(*e); sys.stderr.flush(); os._exit(1)
 root.report_callback_exception = boom
-root.after(5000, step1); root.after(60000, lambda: os._exit(3)); 
+root.after(5000, step1); root.after(70000, lambda: os._exit(3)); 
 try:
     root.mainloop(); print("window closed by itself", flush=True)
 except BaseException:
