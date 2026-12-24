@@ -1,0 +1,29 @@
+# Takes pictures of the app on Windows, so its look can be checked before a release.
+# They go on a temporary branch that deletes itself after ten minutes.
+name: Look preview
+on:
+  push:
+    branches: [main]
+    paths: ["test_ui_preview.py", ".github/workflows/ui-preview.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  shots:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install customtkinter==5.2.2 pillow pystray python-dotenv requests
+      - shell: pwsh
+        run: |
+          reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v EnableTransparency /t REG_DWORD /d 1 /f
+          foreach ($l in "0.0","0.5","1.0","off") { python test_ui_preview.py $l }
+          git config user.name "github-actions"; git config user.email "github-actions@users.noreply.github.com"
+          git checkout --orphan ui-preview; git rm -rfq --cached .; git add -f shots; git commit -qm "Preview pictures"
+          git push -f origin ui-preview
+          Start-Sleep 600
+          git push origin --delete ui-preview
