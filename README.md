@@ -58,6 +58,7 @@ The key is yours and tied to your own Spotify account. Nothing is shared with an
 | **Your song** | make this my song · play my song |
 | **Wrapped** | how was my week · show my Voice Wrapped |
 | **Queue** | queue [song] |
+| **Close apps** | close [app] · close this window · force close [app] (for one that's stuck; it won't ask about unsaved work) |
 | **Your own** | Make custom commands in Settings: play something, run several commands, open a website or app, or have Jarvis say something |
 
 ## Features

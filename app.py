@@ -329,6 +329,7 @@ class App:
         root.after(4000, self.check_updates)
         root.after(500, self._watch_show_request)
         root.after(1500, self._start_ducker)
+        root.after(3000, self._new_reports)
         root.after(8000, self._mail)
         root.after(12000, self._check_wrapped)
         self.app_watch = AppWatcher(lambda name, music: self.q.put(f"__APP_OPENED__{name}|{music}"))
@@ -826,11 +827,16 @@ class App:
         except Exception:
             pass
 
-    def _new_reports(self, n):
+    def _new_reports(self, n=0):
+        """n new ones just came in, or (at startup) a reminder of the ones that are still there."""
+        waiting = len(extras.read_reports()) if extras.is_maker() else 0
+        if not waiting:
+            return
         old = getattr(self, "report_bar", None)
         if old and old.winfo_exists():
             old.destroy()
-        text = "New bug report" if n == 1 else f"{n} new bug reports"
+        text = ("New bug report" if n == 1 else f"{n} new bug reports") if n else \
+            f"{waiting} bug report{'s' if waiting > 1 else ''} waiting"
         self.report_bar = self._bar(text + " — tap to read", lambda: ReportsWindow(self))
         self._tell(text + ". Open the app to read it.")
 
