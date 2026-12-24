@@ -23,15 +23,10 @@ jobs:
       - run: pip install customtkinter==5.2.2 pillow pystray python-dotenv requests psutil numpy
       - shell: pwsh
         run: |
-          reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v EnableTransparency /t REG_DWORD /d 1 /f
           mkdir shots -Force | Out-Null
           cmd /c "python -u test_extras_windows.py > shots\extras.txt 2>&1"; $code = $LASTEXITCODE
           Get-Content shots/extras.txt; "extras exit code: $code" | Tee-Object shots/extras_code.txt; if ($code -ne 0) { "::error::extras test failed"; $bad = 1 }
-          foreach ($l in "0.0","0.5","1.0") { python test_ui_preview.py light $l settings }
-          python test_ui_preview.py dark 0.5 settings
-          python test_ui_preview.py light 0.5 extras
-          python test_ui_preview.py dark 0.5 extras
-          python test_ui_preview.py off 0.5 extras
+          foreach ($m in "dark","light") { foreach ($v in "settings","extras") { python test_ui_preview.py $m $v } }
           git config user.name "github-actions"; git config user.email "github-actions@users.noreply.github.com"
           git checkout --orphan ui-preview; git rm -rfq --cached .; git add -f shots; git commit -qm "Preview pictures"
           git push -f origin ui-preview
