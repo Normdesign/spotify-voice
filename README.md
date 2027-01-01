@@ -6,7 +6,7 @@ Control Spotify on your Windows PC with your voice. Say **"Hey Jarvis"**, then a
 
 > "Hey Jarvis, play Octane by Don Toliver" · "Hey Jarvis, skip" · "Hey Jarvis, turn it up 10 percent" · "Hey Jarvis, make a playlist based on what I'm listening to"
 
-The wake word and speech recognition run **offline on your PC**. Your voice never leaves it. The app goes online to control Spotify, find similar songs (Deezer), look up lyrics (LRCLIB), check for updates, and send a bug report if you write one.
+The wake word and speech recognition run **offline on your PC**. Your voice never leaves it. To tell you apart from your speakers, it also keeps the last few seconds of the PC's own sound in memory, and never saves or sends it. The app goes online to control Spotify, find similar songs (Deezer), look up lyrics (LRCLIB), check for updates, and send a bug report if you write one.
 
 ## Download
 
@@ -68,6 +68,7 @@ The key is yours and tied to your own Spotify account. Nothing is shared with an
 - Custom commands that play something, open an app or website, or run several commands at once
 - Music for apps: pick what plays when an app opens
 - Turns the music down while you give a command, and while people talk in Discord
+- Ignores the wake word when it comes out of your speakers or an open-back headset, so friends can't set yours off
 - A small song card when you ask what's playing
 - Voice Wrapped: a weekly recap any time, and a yearly one around when Spotify's comes out. Your stats stay on your PC
 - Optional spoken replies in a British "Jarvis"-style voice (offline)
