@@ -23,6 +23,8 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python test_phrases.py
       - run: python test_duck_logic.py
+      - run: python test_hearing_logic.py
+      - run: python test_hearing_windows.py
       - run: python test_duck_windows.py
       - run: python test_close_logic.py
       - run: python test_close_windows.py
