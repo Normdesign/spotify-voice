@@ -197,9 +197,21 @@ class Tap:
             return max((p for t, p in self.peaks if now - t <= seconds), default=0.0)
 
 
-def everything_else(log):
-    """All sound on this PC except this app's own."""
-    return Tap(os.getpid, EVERYTHING_BUT, log=log)
+NOBODY = 0x7FFFFFF8                    # no program ever has this id (a real one would stay below it)
+
+
+def _open_all(_pid, mode):
+    """Windows only offers "everything except one program and whatever it opened". Leaving out this app would
+    also leave out a game it opened for you, so leave out a program that doesn't exist."""
+    try:
+        return _open_stream(NOBODY, mode)
+    except Exception:
+        return _open_stream(os.getpid(), mode)
+
+
+def everything(log):
+    """All sound on this PC."""
+    return Tap(os.getpid, EVERYTHING_BUT, _open_all, log)
 
 
 def top_process(names):

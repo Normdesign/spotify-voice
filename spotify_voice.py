@@ -2261,7 +2261,7 @@ def main():
     pretty = WAKE_WORD.replace("_", " ").title()
     import collections
     recent = collections.deque(maxlen=int(2.5 * SAMPLE_RATE / CHUNK))   # last 2.5 s of audio
-    pc = pcsound.everything_else(log).start() if sys.platform.startswith("win") else None
+    pc = pcsound.everything(log).start() if sys.platform.startswith("win") else None
     dip = VoiceDip()
     if os.path.exists(dip.note):
         threading.Thread(target=dip.recover, daemon=True).start()

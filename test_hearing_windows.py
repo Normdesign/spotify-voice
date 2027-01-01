@@ -22,7 +22,7 @@ for n in ("Discord", "Spotify"):
     procs[n] = subprocess.Popen([exe, "-c", PLAYER, os.path.join(here, "test_hey_jarvis.wav")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     assert procs[n].stdout.readline().strip() == "ready"
 def do(n, what): procs[n].stdin.write(what + "\n"); procs[n].stdin.flush()
-audio = sv._WinAudio(); pc = pcsound.everything_else(print).start(); wake = sv.WakeDetector("hey_jarvis"); time.sleep(4)
+audio = sv._WinAudio(); pc = pcsound.everything(print).start(); wake = sv.WakeDetector("hey_jarvis"); time.sleep(4)
 assert audio.tap.working and audio.tap.pid, "can't listen to one program"; assert pc.working, "can't listen to the PC"
 def look(what, discord, everything):
     d, p = audio.voice_level(), pc.level(); print(f"{what}: Discord {d:.3f}, whole PC {p:.3f}", flush=True)
