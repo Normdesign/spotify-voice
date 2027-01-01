@@ -2245,8 +2245,9 @@ class SettingsWindow:
         opens(g, "Report a bug", "", ReportWindow)
 
         # startup
-        g = group("LOWER THE MUSIC", "Turns down Spotify, then brings it back up. Your game and Discord stay as "
-                                     "they are. The amount is for Discord.")
+        g = group("LOWER THE MUSIC", "Turns down Spotify, then brings it back up. Your game stays as it is. "
+                                     "Discord also goes quiet for the few seconds you give a command. "
+                                     "The amount is for when people talk.")
         self.duck_cmd = ctk.BooleanVar(value=cfg.get("DUCK_ON_COMMAND", "true") == "true")
         row(g, "While I give a command", lambda f: ctk.CTkSwitch(f, variable=self.duck_cmd, **switch))
         self.duck = ctk.BooleanVar(value=cfg.get("DUCK_FOR_TALK", "true") == "true")

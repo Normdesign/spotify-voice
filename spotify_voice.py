@@ -59,6 +59,7 @@ CHIME = os.getenv("CHIME", "true").lower() == "true"
 LASTFM_API_KEY = os.getenv("LASTFM_API_KEY", "").strip()
 
 SAMPLE_RATE = 16000
+PC_WAKE = 0.1                # wake word score that counts as "the PC played it"
 CHUNK = 1280                 # 80 ms frames, what openWakeWord expects
 MAX_COMMAND_SECONDS = 9
 NO_SPEECH_TIMEOUT = 4.0      # give up if you say nothing after the wake word
@@ -880,6 +881,7 @@ def run_custom(c, spot, ducked_from):
 
 
 import extras
+import pcsound
 
 BY_VOICE = False                 # is the command being run one that was spoken?
 SPOT = None                      # the signed-in Spotify, for the Wrapped window
@@ -903,6 +905,12 @@ class _WinAudio:
         import comtypes
         comtypes.CoInitialize()
         self.voice, self.music = [], []
+        # Discord's own meter in Windows also picks up the game and everything else while you're in a call,
+        # so its sound is listened to directly. The meter is only for older Windows.
+        self.tap = pcsound.Tap(lambda: pcsound.top_process(VOICE_APPS), pcsound.ONLY).start()
+
+    def close(self):
+        self.tap.quit.set()
 
     def refresh(self):
         import comtypes
@@ -932,6 +940,8 @@ class _WinAudio:
         self.voice, self.music = voice, music
 
     def voice_level(self):
+        if self.tap.working:
+            return self.tap.level()
         return max((self._try(m.GetPeakValue, 0.0) for m in self.voice), default=0.0)
 
     def get_music(self):
@@ -1081,9 +1091,93 @@ class TalkDucker:
                 self.quit.wait(1)
         self.beat = None                                      # ended on purpose
         self.restore()
+        if hasattr(self.audio, "close"):
+            self.audio.close()
 
 
 DUCKER = None
+
+
+class VoiceDip:
+    """Turns Discord down for the few seconds you're giving a command, so friends' words coming out of
+    speakers or an open-back headset don't end up in it."""
+    LEVEL = 0.1
+
+    def __init__(self, sessions=None):
+        self.sessions = sessions or self._sessions
+        self.held, self.note = [], os.path.join(DATA_DIR, "discord_volume.txt")
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _sessions():
+        import comtypes
+        import psutil
+        from pycaw.pycaw import AudioUtilities, IAudioSessionManager2, IAudioSessionControl2
+        from pycaw.api.audioclient import ISimpleAudioVolume
+        comtypes.CoInitialize()
+        out, devices = [], AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(0, 1)
+        for i in range(devices.GetCount()):
+            try:
+                ss = devices.Item(i).Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
+                                              ).QueryInterface(IAudioSessionManager2).GetSessionEnumerator()
+                for j in range(ss.GetCount()):
+                    try:
+                        c = ss.GetSession(j).QueryInterface(IAudioSessionControl2)
+                        if c.GetProcessId() and psutil.Process(c.GetProcessId()).name().lower() in VOICE_APPS:
+                            out.append(c.QueryInterface(ISimpleAudioVolume))
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        return out
+
+    def down(self):
+        with self.lock:
+            if self.held:
+                return
+            try:
+                held = [(v, v.GetMasterVolume()) for v in self.sessions()]
+                held = [(v, was) for v, was in held if was > self.LEVEL]
+                if not held:
+                    return
+                with open(self.note, "w") as f:             # so a crash right now can't leave Discord quiet
+                    f.write(f"{max(was for _, was in held):.4f}")
+                self.held = held
+                for v, was in held:
+                    v.SetMasterVolume(was * self.LEVEL, None)
+            except Exception:
+                pass
+
+    def up(self):
+        with self.lock:
+            for v, was in self.held:
+                try:
+                    v.SetMasterVolume(was, None)
+                except Exception:
+                    pass
+            if self.held:
+                self.held = []
+                self._forget()
+
+    def _forget(self):
+        try:
+            os.remove(self.note)
+        except OSError:
+            pass
+
+    def recover(self):
+        """Discord was left turned down by a crash: put it back. Kept until Discord is there to fix."""
+        try:
+            with open(self.note) as f:
+                was = float(f.read())
+            vols = self.sessions()
+            for v in vols:
+                if v.GetMasterVolume() <= was * self.LEVEL + 0.02:
+                    v.SetMasterVolume(min(1.0, was), None)
+            if vols:
+                self._forget()
+        except Exception:
+            pass
 
 
 def _note_stuck(d):
@@ -1115,6 +1209,8 @@ def _watch_ducker(every=2.0, make=None, limit=5):
         _note_stuck(d)
         d.base = None                                         # if it ever wakes up, it leaves the volume alone
         d.quit.set()
+        if hasattr(d.audio, "close"):
+            d.audio.close()
         stale, replaced = 0, replaced + 1
         DUCKER = make() if make else TalkDucker(round(d.level * 100))
         threading.Thread(target=DUCKER.run, daemon=True).start()
@@ -1977,6 +2073,25 @@ class WakeDetector:
         padded = f" {text} "
         return any(f" {v} " in padded for v in self.variants)
 
+    def in_clip(self, clip, whisper=None):
+        """Is the wake word anywhere in this sound? Leaves the live listening alone."""
+        if len(clip) < SAMPLE_RATE // 3 or np.abs(clip.astype(np.int32)).max() < 60:
+            return False
+        if self.kind != "oww":
+            return whisper is not None and confirm_wake(whisper, clip, quiet=True)
+        if self.second is None:
+            from openwakeword.model import Model
+            self.second = Model(wakeword_models=[self.word], inference_framework="onnx")
+        self.second.reset()
+        loudest = np.abs(clip.astype(np.int32)).max()
+        clip = np.clip(clip * min(8.0, 16000 / loudest), -32768, 32767).astype(np.int16)    # quiet PC volume counts too
+        x = np.concatenate([np.zeros(SAMPLE_RATE * 2, np.int16), clip, np.zeros(SAMPLE_RATE // 2, np.int16)])
+        best = 0.0
+        for i in range(0, len(x) - CHUNK + 1, CHUNK):
+            best = max(best, max(self.second.predict(x[i:i + CHUNK]).values()))
+        return best >= PC_WAKE
+    second = None
+
     def reset(self):
         if self.kind == "oww":
             self.model.reset()
@@ -1984,7 +2099,7 @@ class WakeDetector:
             self.rec.Reset()
 
 
-def confirm_wake(whisper, audio_int16):
+def confirm_wake(whisper, audio_int16, quiet=False):
     """Second opinion from Whisper so humming, singing or random noise
     doesn't count as the wake word."""
     audio = audio_int16.astype(np.float32) / 32768.0
@@ -1992,10 +2107,10 @@ def confirm_wake(whisper, audio_int16):
         segs, _ = transcribe(whisper, audio, beam_size=3)
         text = clean_wake_text(" ".join(x.text for x in segs))
     except Exception:
-        return True
+        return not quiet
     phrase = WAKE_WORD.replace("_", " ").lower()
     ok = wake_text_matches(text, phrase)
-    if not ok:
+    if not ok and not quiet:
         log(f"(ignored: sounded like \"{text or '...'}\")")
     return ok
 
@@ -2146,6 +2261,10 @@ def main():
     pretty = WAKE_WORD.replace("_", " ").title()
     import collections
     recent = collections.deque(maxlen=int(2.5 * SAMPLE_RATE / CHUNK))   # last 2.5 s of audio
+    pc = pcsound.everything_else(log).start() if sys.platform.startswith("win") else None
+    dip = VoiceDip()
+    if os.path.exists(dip.note):
+        threading.Thread(target=dip.recover, daemon=True).start()
     log(f"Ready. Say \"{pretty}\" then your command.")
 
     def run_typed(text):
@@ -2174,6 +2293,12 @@ def main():
                 mic.flush()          # drop any backlog so it stays real-time
                 continue
 
+            if pc and pc.working and wake.in_clip(pc.recent(), checker):
+                log("(ignored: that came out of your speakers or headset, not you)")
+                wake.reset()
+                mic.flush()
+                continue
+
             log("Wake word!")
             chime()
             ducked_from = None
@@ -2182,9 +2307,10 @@ def main():
                 nonlocal ducked_from
                 if DUCKER:
                     DUCKER.paused = True
-                    if DUCKER.base is not None:               # already turned down: people are talking
-                        return
-                if os.getenv("DUCK_ON_COMMAND", "true").lower() != "true":
+                lower = os.getenv("DUCK_ON_COMMAND", "true").lower() == "true"
+                if lower and sys.platform.startswith("win"):
+                    dip.down()
+                if not lower or (DUCKER and DUCKER.base is not None):     # already turned down: people are talking
                     return
                 pb = spot.playback()
                 if pb and pb.get("is_playing") and pb.get("device"):
@@ -2200,8 +2326,11 @@ def main():
 
             tail = list(recent)[-int(1.2 * SAMPLE_RATE / CHUNK):]     # the "hey spotify" part
             last_rms = float(np.sqrt(np.mean(tail[-1].astype(np.float32) ** 2))) if tail else 0
-            audio = mic.record_command(already_talking=last_rms > mic.speech_threshold)
-            duck_thread.join()
+            try:
+                audio = mic.record_command(already_talking=last_rms > mic.speech_threshold)
+            finally:
+                duck_thread.join()
+                dip.up()
             set_vol = False
             try:
                 parts = [np.concatenate(tail).astype(np.float32) / 32768.0] if tail else []
@@ -2236,6 +2365,8 @@ def main():
     except (KeyboardInterrupt, Stopped):
         log("Stopped.")
     finally:
+        if pc:
+            pc.quit.set()
         try:
             mic.stream.stop(); mic.stream.close()
         except Exception:
